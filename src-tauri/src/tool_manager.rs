@@ -674,7 +674,9 @@ if _hd_os.environ.get("HEADROOM_SDK") == "headroom-desktop-proxy":
         from headroom.proxy import turn_hooks as _hd_turn_hooks
 
         _hd_old_cap = 100 * 1024 * 1024
-        _hd_codex_cap = 256 * 1024 * 1024
+        # 256 MiB refused a 258 MiB Codex history (RUST-WR, 0.9.68); the hook
+        # prunes old tool images toward 24 MiB, so admit twice that.
+        _hd_codex_cap = 512 * 1024 * 1024
         if (_hd_os.environ.get("HEADROOM_CODEX_IMAGE_HISTORY", "1") != "0"
             and _hd_metadata.version("headroom-ai") == "0.45.0"
             and _hd_body_helpers.MAX_REQUEST_BODY_SIZE == _hd_old_cap
@@ -786,8 +788,9 @@ if _hd_os.environ.get("HEADROOM_SDK") == "headroom-desktop-proxy":
 
             _hd_body_limit.RequestBodyLimitMiddleware.__call__ = _hd_codex_body_limit_call
             _hd_body_helpers.MAX_REQUEST_BODY_SIZE = _hd_codex_cap
-            # zstd shrinks base64 images only to ~75%, so a 256 MiB wire body
-            # decodes to ~340 MiB; a 256 MiB decoded cap 400'd it (RUST-VZ).
+            # zstd shrinks base64 images only to ~75%, so a wire body decodes
+            # to ~1.33x its size; a decoded cap equal to the wire cap 400'd one
+            # (RUST-VZ).
             _hd_body_helpers.MAX_DECOMPRESSED_BODY_SIZE = 2 * _hd_codex_cap
             _hd_turn_hooks.register_turn_hook(_hd_CodexImageHistoryHook())
             _hd_bound.add("codex_compaction_body")
@@ -17724,8 +17727,8 @@ import asyncio
 import json
 from headroom.proxy import helpers, request_body_limit, turn_hooks
 import zstandard
-assert helpers.MAX_REQUEST_BODY_SIZE == 256 * 1024 * 1024
-assert helpers.MAX_DECOMPRESSED_BODY_SIZE == 512 * 1024 * 1024
+assert helpers.MAX_REQUEST_BODY_SIZE == 512 * 1024 * 1024
+assert helpers.MAX_DECOMPRESSED_BODY_SIZE == 1024 * 1024 * 1024
 body = zstandard.ZstdCompressor().compress(b'x' * (179 * 1024 * 1024))
 assert len(helpers._zstd_bounded(body)) == 179 * 1024 * 1024
 
@@ -17744,7 +17747,8 @@ async def check_limit(client, size):
     return called, sent[0]['status']
 
 assert asyncio.run(check_limit('codex', 179 * 1024 * 1024)) == ([True], 200)
-assert asyncio.run(check_limit('codex', 257 * 1024 * 1024)) == ([], 413)
+assert asyncio.run(check_limit('codex', 270_586_518)) == ([True], 200)
+assert asyncio.run(check_limit('codex', 513 * 1024 * 1024)) == ([], 413)
 assert asyncio.run(check_limit('opencode', 179 * 1024 * 1024)) == ([], 413)
 
 image = 'data:image/png;base64,' + 'A' * (24 * 1024 * 1024)

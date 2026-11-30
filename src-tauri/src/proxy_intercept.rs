@@ -43,10 +43,10 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 // always-on proxy). 100 MiB clears Anthropic's 32 MB request limit with room to
 // spare for image payloads.
 const MAX_DIRECT_BODY: usize = 100 * 1024 * 1024;
-// The bundled Python proxy decodes up to 512 MiB for image-heavy Codex requests
-// (2x its 256 MiB wire cap). Keep in step with the sitecustomize vendor.
+// The bundled Python proxy decodes up to 1 GiB for image-heavy Codex requests
+// (2x its 512 MiB wire cap). Keep in step with the sitecustomize vendor.
 // Inspect in bounded chunks before handing it a request that it would reject.
-const MAX_CODEX_DECODED_BODY: usize = 512 * 1024 * 1024;
+const MAX_CODEX_DECODED_BODY: usize = 1024 * 1024 * 1024;
 // A measured request can hold up to 100 MiB compressed in this process, and
 // direct forwarding can briefly copy it. Bound total memory across sessions.
 static CODEX_BODY_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -7076,7 +7076,7 @@ mod tests {
         backend_port::reset_for_tests();
     }
 
-    /// A Codex request that would cross the Python decoder's 512 MiB ceiling
+    /// A Codex request that would cross the Python decoder's 1 GiB ceiling
     /// goes to the account's Codex upstream with its zstd bytes unchanged.
     #[tokio::test]
     #[serial]
@@ -7084,7 +7084,7 @@ mod tests {
         use std::io::Write;
 
         // Streaming encoding matches Codex's size-unknown zstd frame. The
-        // compressed body stays tiny, so this test does not allocate 513 MiB.
+        // compressed body stays tiny, so this test does not allocate 1 GiB.
         let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
         let chunk = [b'x'; 64 * 1024];
         for _ in 0..=(super::MAX_CODEX_DECODED_BODY / chunk.len()) {
