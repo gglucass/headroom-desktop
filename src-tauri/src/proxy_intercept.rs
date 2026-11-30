@@ -3304,6 +3304,20 @@ fn note_codex_prompt_outcome(
     } else {
         format!("{kind}, {err_type}/{err_code}")
     };
+    // Starlette's plain-text 500 is an exception the backend's handler did not
+    // catch (RUST-R7). uvicorn logs its traceback to stderr, which only the
+    // spawn's capture in the runtime logs dir holds, not `proxy-<port>.log`.
+    let backend_traceback =
+        (status == Some(500) && error_body == b"Internal Server Error").then(|| {
+            let runtime = crate::tool_manager::ManagedRuntime::bootstrap_root(
+                &crate::storage::app_data_dir(),
+            );
+            crate::tool_manager::newest_proxy_log_path(&runtime.logs_dir())
+                .and_then(|log| crate::log_text_since(&log, 0))
+                .as_deref()
+                .and_then(newest_traceback)
+                .unwrap_or_else(|| "no traceback in proxy log".into())
+        });
     sentry::with_scope(
         |scope| {
             scope.set_tag("codex_failure_kind", kind);
@@ -3311,6 +3325,9 @@ fn note_codex_prompt_outcome(
                 scope.set_tag("upstream_status", status);
             }
             scope.set_tag("upstream_request_path", req_path);
+            if let Some(traceback) = &backend_traceback {
+                scope.set_extra("backend_traceback", traceback.as_str().into());
+            }
             if !error_body.is_empty() {
                 scope.set_tag("upstream_error_shape", codex_error_shape_tag(error_body));
                 scope.set_extra("error_body", codex_error_summary(error_body).into());
@@ -3336,6 +3353,36 @@ fn note_codex_prompt_outcome(
             );
         },
     );
+}
+
+/// The newest Python traceback in a backend log tail: its last `Traceback
+/// (most recent call last):`, the indented frames under it and the exception
+/// line, secrets redacted, the innermost 4 KB. Nothing else leaves the machine,
+/// because the log can quote requests (`--log-messages`), and neither do the
+/// lines a multi-line exception message runs on to.
+fn newest_traceback(log: &str) -> Option<String> {
+    const HEADER: &str = "Traceback (most recent call last):";
+    let mut block = vec![HEADER];
+    for line in log[log.rfind(HEADER)?..].lines().skip(1) {
+        if line.starts_with(char::is_whitespace) {
+            block.push(line);
+            continue;
+        }
+        // `pkg.ClassName: message`. A wheel log record opens with its
+        // timestamp and a uvicorn one with an upper-case level: neither passes.
+        let name = line.split_once(':').map_or(line, |(name, _)| name);
+        if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            && name.chars().any(|c| c.is_ascii_lowercase())
+        {
+            block.push(line);
+        }
+        break;
+    }
+    let block = crate::tool_manager::redact_sensitive(&block.join("\n"));
+    Some(crate::tail_bytes_for_sentry(&block, 4096))
 }
 
 /// A status the user saw as a failed request, for the per-day
@@ -5776,16 +5823,17 @@ mod tests {
         is_geo_blocked_opencode_error, is_grok_inference_path, is_grok_request,
         is_hop_by_hop_request_header, is_hop_by_hop_response_header, is_local_proxy_path,
         is_missing_auth_error, is_openai_path, is_outdated_opencode_error, is_prompt_request_head,
-        is_reportable_upstream_error, is_vscode_claude_ua, ollama_codex_direct_base, os_error_key,
-        parse_codex_rate_limit_headers, parse_request_head, parse_response_status,
-        plugin_direct_url, probe_port, read_http_headers, request_has_header,
-        request_is_loopback_safe, request_uses_chatgpt_auth, response_content_type, run,
-        sanitize_stale_tool_references, should_report_throttled, should_report_upstream_error,
-        stamp_client_header, stamp_codex_client_header, stamp_headroom_bypass_header,
-        stamp_request_header, strip_request_header, take_plugin_route, unreachable_cause,
-        verdict_permits_reuse, verdict_unwires_clients, with_unreachable_cause, BypassFlag,
-        CodexTerminalReader, HeldPortVerdict, ParsedRequestHead, PortProbe, ResponseSniffer,
-        SharedToken, FIRST_OPTIMIZED_REQUEST_REPORTED,
+        is_reportable_upstream_error, is_vscode_claude_ua, newest_traceback,
+        ollama_codex_direct_base, os_error_key, parse_codex_rate_limit_headers, parse_request_head,
+        parse_response_status, plugin_direct_url, probe_port, read_http_headers,
+        request_has_header, request_is_loopback_safe, request_uses_chatgpt_auth,
+        response_content_type, run, sanitize_stale_tool_references, should_report_throttled,
+        should_report_upstream_error, stamp_client_header, stamp_codex_client_header,
+        stamp_headroom_bypass_header, stamp_request_header, strip_request_header,
+        take_plugin_route, unreachable_cause, verdict_permits_reuse, verdict_unwires_clients,
+        with_unreachable_cause, BypassFlag, CodexTerminalReader, HeldPortVerdict,
+        ParsedRequestHead, PortProbe, ResponseSniffer, SharedToken,
+        FIRST_OPTIMIZED_REQUEST_REPORTED,
     };
     use crate::backend_port;
     use crate::bearer::BearerToken;
@@ -8409,6 +8457,29 @@ mod tests {
         );
         assert_eq!(codex_failure_kind(Some(200), b""), "stream");
         assert_eq!(codex_failure_kind(None, b""), "dropped");
+    }
+
+    #[test]
+    fn newest_traceback_keeps_only_the_last_block() {
+        let log = "2026-11-30 08:00:00,000 - headroom.proxy - INFO - early\n\
+            Traceback (most recent call last):\n  File \"a.py\", line 1, in a\nKeyError: 'old'\n\
+            2026-11-30 08:00:01,000 - headroom.proxy - INFO - messages=[{\"content\": \"my prompt\"}]\n\
+            ERROR:    Exception in ASGI application\n\
+            Traceback (most recent call last):\n  File \"b.py\", line 2, in b\n    call(\"sk-ant-abc123\")\n\
+            pydantic_core.ValidationError: 1 validation error for Body\n\
+            input\n  Field required [input_value={'prompt': 'hello'}]\n";
+        assert_eq!(
+            newest_traceback(log).as_deref(),
+            Some(
+                "Traceback (most recent call last):\n  File \"b.py\", line 2, in b\n    \
+                 call(\"[REDACTED]\")\npydantic_core.ValidationError: 1 validation error for Body"
+            )
+        );
+        // An exception group indents its own exception line; the next record is not one.
+        let group = "    | Traceback (most recent call last):\n    |   File \"c.py\", line 3, in c\n    \
+            | OSError: boom\n    +------\nINFO:     127.0.0.1:5000 - \"POST /v1/responses HTTP/1.1\" 500\n";
+        assert!(!newest_traceback(group).unwrap().contains("INFO"));
+        assert_eq!(newest_traceback("2026-11-30 - INFO - fine\n"), None);
     }
 
     /// Line shapes from wheel 0.41.0's streaming, passthrough and buffered paths.

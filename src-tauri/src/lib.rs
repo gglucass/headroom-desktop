@@ -2668,7 +2668,7 @@ const SENTRY_EXTRA_TAIL_BYTES: usize = 12_000;
 /// (RUST-7C). Panicking here loses the very report being assembled, and on the
 /// `bootstrap_abandoned` path it happens during startup, before there is a
 /// window to show anything in.
-fn tail_bytes_for_sentry(text: &str, max_bytes: usize) -> String {
+pub(crate) fn tail_bytes_for_sentry(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_string();
     }
