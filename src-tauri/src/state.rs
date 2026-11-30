@@ -9635,6 +9635,15 @@ pub(crate) fn classify_startup_error(raw: &str) -> Option<String> {
                 .into(),
         );
     }
+    // macOS EBADARCH (RUST-XR): the start path already discarded the runtime
+    // and bootstrap installs one for this Mac's processor.
+    if raw.contains("Bad CPU type in executable") {
+        return Some(
+            "Headroom's runtime was built for a different processor, usually because it \
+             came over from an older Mac. Headroom installs a fresh one for this Mac on its own."
+                .into(),
+        );
+    }
     // One stdlib file gone from the base (RUST-SM: `linecache.py`). The start
     // path already discarded the base and re-downloads it on its own;
     // if the file keeps vanishing, the user's antivirus is the likely cause.

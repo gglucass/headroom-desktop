@@ -2914,6 +2914,18 @@ impl ManagedRuntime {
         crate::client_adapters::remove_dir_all_retry(&self.python_dir)
     }
 
+    /// Drop a runtime built for another CPU (RUST-XR): the base AND the venv's
+    /// site-packages, whose native wheels share the base's CPU and which pip's
+    /// `--upgrade` keeps as "already satisfied". READY stays, so the start's
+    /// caller routes to bootstrap's re-download as for a corrupt base, and
+    /// bootstrap recreates the now pip-less venv (`managed_venv_has_pip`).
+    /// Site-packages goes first: a base dropped without it rebuilds nothing.
+    pub fn discard_wrong_cpu_runtime(&self) -> Result<()> {
+        retire_venv(&self.venv_dir.join("lib"))?;
+        self.discard_base_interpreter()
+            .with_context(|| format!("removing {}", self.python_dir.display()))
+    }
+
     /// Base interpreter present and able to boot (see
     /// [`Self::standalone_stdlib_present`]). This, not `standalone_python()`
     /// alone, is the gate for both "installed" and "skip the download":
@@ -4620,16 +4632,31 @@ impl ToolManager {
                 // of RUST-9M's rename (Sentry RUST-9X, launch auto-start on
                 // 0.8.8). Transient by nature; retry briefly before failing
                 // the launch.
-                let spawned = crate::client_adapters::retry_transient_denied(|| command.spawn())
-                    .with_context(|| {
-                        format!(
-                            "starting headroom background process: {} {}",
-                            executable.display(),
-                            args.join(" ")
-                        )
-                    });
-                let Some(mut child) =
-                    spawned_or_next_variant(spawned, idx + 1 < startup_variants.len())?
+                let spawned = crate::client_adapters::retry_transient_denied(|| command.spawn());
+                // The runtime is for another CPU: an Intel Mac's, migrated to
+                // an Apple Silicon Mac without Rosetta (RUST-XR). Every variant
+                // runs the same interpreter, so rebuild instead of trying on.
+                let wrong_cpu = spawned.as_ref().is_err_and(is_wrong_cpu_type);
+                if wrong_cpu {
+                    log::info!(
+                        "headroom runtime is built for another CPU; discarding it so \
+                         bootstrap rebuilds it"
+                    );
+                    if let Err(err) = self.runtime.discard_wrong_cpu_runtime() {
+                        log::error!("discarding the wrong-CPU runtime failed: {err:#}");
+                    }
+                }
+                let spawned = spawned.with_context(|| {
+                    format!(
+                        "starting headroom background process: {} {}",
+                        executable.display(),
+                        args.join(" ")
+                    )
+                });
+                let Some(mut child) = spawned_or_next_variant(
+                    spawned,
+                    !wrong_cpu && idx + 1 < startup_variants.len(),
+                )?
                 else {
                     continue;
                 };
@@ -17079,6 +17106,11 @@ fn spawned_or_next_variant<T>(spawned: Result<T>, has_next: bool) -> Result<Opti
     }
 }
 
+/// macOS EBADARCH, "Bad CPU type in executable": the binary is for another CPU.
+fn is_wrong_cpu_type(err: &std::io::Error) -> bool {
+    cfg!(target_os = "macos") && err.raw_os_error() == Some(86)
+}
+
 /// True for a startup exit that means the process was taken down mid-flight
 /// rather than exiting on its own terms: Windows reports a native abort as
 /// 0xffffffff (and the 0xc00000xx family), unix as a signal.
@@ -24209,6 +24241,53 @@ Always run the linter first.
         assert!(
             !manager.base_interpreter_lost(),
             "a first run waits for the wizard"
+        );
+    }
+
+    /// RUST-XR: an Intel Mac's runtime on an Apple Silicon Mac without Rosetta
+    /// fails every spawn with EBADARCH. The start path drops the base and the
+    /// venv's x86_64 site-packages together, keeping READY so bootstrap
+    /// rebuilds both without an Install click.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_runtime_for_another_cpu_is_discarded_for_a_full_rebuild() {
+        let (_root, runtime, manager) = seed_test_runtime("wrong-cpu-runtime");
+        // A 64-bit Mach-O header for PowerPC64, a CPU no current Mac runs.
+        let base = runtime.standalone_python();
+        fs::create_dir_all(base.parent().unwrap()).unwrap();
+        let mut macho = [0xcf, 0xfa, 0xed, 0xfe, 0x12, 0, 0, 0x01, 0, 0, 0, 0, 2].to_vec();
+        macho.resize(4096, 0);
+        fs::write(&base, &macho).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+        seed_stdlib_landmark(&runtime);
+        let venv_python = runtime.managed_python();
+        fs::create_dir_all(venv_python.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&base, &venv_python).unwrap();
+        let native = runtime
+            .venv_dir
+            .join("lib/python3.12/site-packages/pydantic_core/_pydantic_core.so");
+        fs::create_dir_all(native.parent().unwrap()).unwrap();
+        fs::write(&native, b"x86_64").unwrap();
+        fs::write(runtime.ready_flag(), b"").unwrap();
+        fs::write(runtime.venv_dir.join("pyvenv.cfg"), b"").unwrap();
+        assert!(manager.python_runtime_installed());
+
+        let err = std::process::Command::new(&venv_python)
+            .spawn()
+            .expect_err("a foreign-CPU binary must not start");
+        assert!(super::is_wrong_cpu_type(&err), "{err}");
+
+        runtime.discard_wrong_cpu_runtime().unwrap();
+        assert!(!runtime.python_dir.exists(), "the base goes");
+        assert!(
+            !runtime.venv_dir.join("lib").exists(),
+            "its native wheels go"
+        );
+        assert!(runtime.ready_flag().exists());
+        assert!(runtime.tools_dir.join("headroom.json").exists());
+        assert!(
+            manager.base_interpreter_lost(),
+            "READY must route the start to bootstrap's re-download"
         );
     }
 

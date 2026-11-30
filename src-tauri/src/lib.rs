@@ -3475,11 +3475,13 @@ pub(crate) fn capture_headroom_start_failure(context: &str, err: &anyhow::Error)
     // A base interpreter that lost a stdlib file (antivirus quarantine,
     // RUST-SM) is the machine's fault, and the next launch re-downloads the
     // base: Warning, as the upgrade path files the same cause (RUST-K0). So is
-    // a machine out of memory (RUST-BA), which the hint tells the user, and a
-    // zero-filled venv file, which the watchdog's rebuild replaces.
+    // a machine out of memory (RUST-BA), which the hint tells the user, a
+    // zero-filled venv file, which the watchdog's rebuild replaces, and a
+    // runtime for another CPU (RUST-XR), which the start path rebuilds.
     let level = if matches!(
         startup_error_fingerprint_key(Some(technical_err.as_str())),
         Some("startup_runtime_missing_stdlib")
+            | Some("startup_runtime_wrong_cpu")
             | Some("startup_out_of_memory")
             | Some("startup_venv_zero_filled_file")
     ) {
@@ -3623,6 +3625,11 @@ pub(crate) fn startup_error_fingerprint_key(
         Some("startup_loopback_socket_denied")
     } else if is_port_conflict_failure(err) {
         Some("startup_port_conflict")
+    } else if err.contains("Bad CPU type in executable") {
+        // macOS EBADARCH: the runtime is for another CPU, an Intel Mac's
+        // migrated to Apple Silicon without Rosetta (RUST-XR). The start path
+        // discards it and bootstrap rebuilds it, like a lost stdlib below.
+        Some("startup_runtime_wrong_cpu")
     } else if err.contains("No module named 'encodings'")
         || err.contains("init_fs_encoding")
         || crate::tool_manager::is_corrupt_base_stdlib_signal(err)
@@ -19133,6 +19140,15 @@ Some unrelated content.
             Some("startup_venv_zero_filled_file")
         );
         assert!(super::startup_death_needs_rebuild(Some(zeroed)));
+        // RUST-XR verbatim: an Intel Mac's runtime on Apple Silicon.
+        assert_eq!(
+            startup_error_fingerprint_key(Some(
+                "starting headroom background process: ~/Library/Application Support/Headroom/\
+                 headroom/runtime/venv/bin/python3 -m headroom.proxy.server --port 6768: \
+                 Bad CPU type in executable (os error 86)"
+            )),
+            Some("startup_runtime_wrong_cpu")
+        );
     }
 
     #[test]
