@@ -8704,7 +8704,9 @@ pub fn run() {
             // run a bare `headroom init hook ensure`, which exits 127 here
             // because the app ships no `headroom` on PATH. When the plugin is
             // present and no real CLI is visible, replace only that exact hook
-            // command with `exit 0`. No global PATH changes, nothing pointing
+            // command with `exit 0`, and its `Bash|PowerShell` matcher with
+            // one no tool has (/ship refuses while any shell hook exists).
+            // No global PATH changes, nothing pointing
             // at a file of ours that could later go missing, and the same
             // rewrite works on Windows, macOS, and Linux.
             // `HEADROOM_ABSORB_OSS_PLUGIN=0` opts out and restores.

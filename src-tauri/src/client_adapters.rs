@@ -10524,6 +10524,12 @@ const OSS_PLUGIN_HOOK_COMMAND: &str = "headroom init hook ensure";
 /// or relocated, stranding the plugin with a hook that fails on every Bash
 /// call and a restore string we can no longer match.
 const OSS_PLUGIN_MANAGED_COMMAND: &str = "exit 0";
+/// The plugin's PreToolUse matcher. Claude Code's /ship and /steward refuse to
+/// push while any command hook matches shell tools, whatever it runs, so
+/// `exit 0` alone still blocks them. A matcher no tool has takes the entry out
+/// of that check, and the same exact swap puts it back.
+const OSS_PLUGIN_SHELL_MATCHER: &str = "Bash|PowerShell";
+const OSS_PLUGIN_MANAGED_MATCHER: &str = "TurnedOffByExtraHeadroom";
 static OSS_PLUGIN_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Escape hatch. `HEADROOM_ABSORB_OSS_PLUGIN=0` restores anything we already
@@ -10749,16 +10755,38 @@ fn reconcile_oss_plugin_hooks(current_hooks: &[PathBuf], absorb: bool) -> (bool,
             }
         }
         let result = if absorb {
-            replace_oss_plugin_hook_command(&path, OSS_PLUGIN_HOOK_COMMAND, managed)
+            // The matcher only goes where the command is ours, which also
+            // reaches files an earlier build already set to `exit 0`.
+            replace_oss_plugin_hook_command(&path, OSS_PLUGIN_HOOK_COMMAND, managed).and_then(
+                |swapped| {
+                    Ok(hook_file_contains_command(&path, managed)?
+                        && replace_oss_plugin_hook_command(
+                            &path,
+                            OSS_PLUGIN_SHELL_MATCHER,
+                            OSS_PLUGIN_MANAGED_MATCHER,
+                        )?
+                        || swapped)
+                },
+            )
         } else {
-            replace_oss_plugin_hook_command(&path, managed, OSS_PLUGIN_HOOK_COMMAND)
+            replace_oss_plugin_hook_command(&path, managed, OSS_PLUGIN_HOOK_COMMAND).and_then(
+                |swapped| {
+                    Ok(replace_oss_plugin_hook_command(
+                        &path,
+                        OSS_PLUGIN_MANAGED_MATCHER,
+                        OSS_PLUGIN_SHELL_MATCHER,
+                    )? || swapped)
+                },
+            )
         };
         match result {
             Ok(true) => changed.push(path.display().to_string()),
             Ok(false) => {}
             Err(err) => log::warn!("oss plugin hook: {err:#}"),
         }
-        match hook_file_contains_command(&path, managed) {
+        match hook_file_contains_command(&path, managed).and_then(|cmd| {
+            Ok(cmd || hook_file_contains_command(&path, OSS_PLUGIN_MANAGED_MATCHER)?)
+        }) {
             Ok(true) => still_managed.push(path),
             Ok(false) => {}
             Err(err) => {
@@ -23945,6 +23973,30 @@ sys.exit(3)
             2
         );
         assert!(!raw.contains(super::OSS_PLUGIN_HOOK_COMMAND));
+        // /ship refuses to push while any command hook matches shell tools.
+        let value: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            value["hooks"]["PreToolUse"][0]["matcher"],
+            super::OSS_PLUGIN_MANAGED_MATCHER
+        );
+    }
+
+    /// Builds before the matcher swap left `exit 0` on `Bash|PowerShell`,
+    /// which still blocks /ship. The next pass must reach those files too.
+    #[test]
+    fn an_already_neutralized_hook_also_loses_its_shell_matcher() {
+        let home = TestHome::new();
+        let hooks = seed_oss_plugin(home.path(), "headroom@headroom-marketplace");
+        let managed = serde_json::to_string(super::OSS_PLUGIN_MANAGED_COMMAND).unwrap();
+        let bare = serde_json::to_string(super::OSS_PLUGIN_HOOK_COMMAND).unwrap();
+        let old_build = fs::read_to_string(&hooks).unwrap().replace(&bare, &managed);
+        fs::write(&hooks, old_build).unwrap();
+
+        assert!(super::absorb_oss_plugin_with_cli_on_path(false));
+
+        let raw = fs::read_to_string(&hooks).unwrap();
+        assert!(!raw.contains(super::OSS_PLUGIN_SHELL_MATCHER));
+        assert!(raw.contains(super::OSS_PLUGIN_MANAGED_MATCHER));
     }
 
     #[test]
@@ -24196,6 +24248,13 @@ sys.exit(3)
             2,
             "the opt-out must hand the hook back, not just stop touching it"
         );
+        let value: Value = serde_json::from_str(&fs::read_to_string(&hooks).unwrap()).unwrap();
+        assert_eq!(
+            value["hooks"]["PreToolUse"][0]["matcher"],
+            super::OSS_PLUGIN_SHELL_MATCHER,
+            "the opt-out must put the shell matcher back too"
+        );
+        assert!(!super::oss_plugin_hook_receipt_path().exists());
     }
 
     #[test]
