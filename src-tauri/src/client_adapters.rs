@@ -5655,6 +5655,21 @@ fn retag_one_codex_db(path: &Path, from: &str, to: &str) -> rusqlite::Result<Opt
     if !has_table {
         return Ok(None);
     }
+    // Read first: an UPDATE takes the write lock even when no row matches, and
+    // this runs on every launch and quit against the store a running Codex is
+    // writing, so a no-op pass was "database is locked" past busy_timeout
+    // (RUST-TE, state_5.sqlite). A read never waits on Codex's writer.
+    let has_match = conn
+        .query_row(
+            "SELECT 1 FROM threads WHERE model_provider = ?1 LIMIT 1",
+            [from],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !has_match {
+        return Ok(Some(0));
+    }
     conn.execute(
         "UPDATE threads SET model_provider = ?2 WHERE model_provider = ?1",
         rusqlite::params![from, to],
@@ -22889,6 +22904,22 @@ sys.exit(3)
         assert_eq!(provider_count(&db, "headroom"), 0);
         assert_eq!(provider_count(&db, "openai"), 3);
         assert_eq!(provider_count(&db, "anthropic"), 1);
+    }
+
+    #[test]
+    fn retag_one_codex_db_with_nothing_to_move_never_waits_on_codex() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("state_5.sqlite");
+        seed_codex_threads_db(&db, &[("a", "openai"), ("b", "anthropic")]);
+        // A running Codex mid-write holds the store's write lock (RUST-TE).
+        let codex = Connection::open(&db).unwrap();
+        codex.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(
+            retag_one_codex_db(&db, "headroom", "openai").unwrap(),
+            Some(0)
+        );
+        codex.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(provider_count(&db, "openai"), 1);
     }
 
     #[test]
