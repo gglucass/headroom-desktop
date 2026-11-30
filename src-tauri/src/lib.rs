@@ -9811,6 +9811,11 @@ fn learn_failure_agent_api_error_line(text: &str) -> Option<&str> {
             // View details or appeal: https://claude.ai/restricted` -- an
             // account restriction, and the line carries its own appeal link.
             || lower.contains("account is on hold")
+            // RUST-XS: `Claude Code can't use your Claude subscription, usually
+            // because a payment is past due · Pay or renew at
+            // https://claude.ai/settings/billing ...` -- billing on the
+            // user's account, and the line names its own remedy.
+            || lower.contains("use your claude subscription")
             // RUST-Q2/Q4: Codex relaying OpenAI's `ERROR: Selected model is
             // at capacity. Please try a different model.` -- the provider out
             // of capacity for the model the user's Codex config selects.
@@ -17823,6 +17828,8 @@ Some unrelated content.
             "Your account is on hold and can't use Claude Code. View details or appeal: https://claude.ai/restricted",
             // RUST-Q2/Q4 verbatim, from `codex exec`.
             "ERROR: Selected model is at capacity. Please try a different model.",
+            // RUST-XS verbatim: billing on the account, with its own remedy.
+            "Claude Code can't use your Claude subscription, usually because a payment is past due \u{b7} Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly), or use an Anthropic API key instead",
         ] {
             let stderr = format!("{marker}{diagnosis}\n  Analysis failed: ...\n");
             assert_eq!(
