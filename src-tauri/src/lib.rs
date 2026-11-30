@@ -9823,6 +9823,17 @@ fn learn_failure_agent_api_error_line(text: &str) -> Option<&str> {
     })
 }
 
+/// True when upstream's `` `<cli>` failed (exit N): `` line, N as Python prints
+/// it (unsigned on Windows), is a session teardown exit: something outside
+/// ended the agent CLI mid-analysis and the next scan redoes it. RUST-XN:
+/// `codex exec` ended with 1073807364 (DBG_TERMINATE_PROCESS) while `headroom
+/// learn` itself exited 1, so the learn exit check below never saw it.
+fn learn_failure_agent_cli_torn_down(text: &str) -> bool {
+    text.split_once("failed (exit ")
+        .and_then(|(_, rest)| rest.split(')').next())
+        .is_some_and(|code| child_exit_is_session_teardown(&format!("exit code: {code}")))
+}
+
 /// The user-facing remedy for [`learn_failure_agent_api_error_line`].
 fn learn_agent_api_error_hint(agent: LearnAgent, line: &str) -> String {
     let (cli, command) = match agent {
@@ -10767,7 +10778,8 @@ fn execute_headroom_learn_run(
                 let session_teardown = output
                     .status
                     .code()
-                    .is_some_and(crate::state::is_session_teardown_exit);
+                    .is_some_and(crate::state::is_session_teardown_exit)
+                    || learn_failure_agent_cli_torn_down(diagnosis);
                 let user_env_condition = path_unreadable
                     || session_teardown
                     || agent_cli_outdated
@@ -17804,6 +17816,28 @@ Some unrelated content.
         let ollama = "ERROR: stream disconnected before completion: Add usage credits or subscribe and save up to 66%: https://ollama.com/plans (ref: 2ba04edb-7d50-4461-abb3-b144d71d7ea3)";
         let stderr = format!("ERROR: Reconnecting... 5/5\n{ollama}\n");
         assert_eq!(learn_failure_agent_limit_line(&stderr), Some(ollama));
+    }
+
+    #[test]
+    fn learn_failure_agent_cli_torn_down_reads_the_clis_own_exit() {
+        // RUST-XN verbatim: Python prints the Windows code unsigned.
+        let codex = "LLM analysis failed: `~\\AppData\\Roaming\\npm\\codex.CMD exec \
+                     --skip-git-repo-check` failed (exit 1073807364):\r\nReading prompt from stdin...";
+        assert!(super::learn_failure_agent_cli_torn_down(codex));
+        assert!(super::learn_failure_agent_cli_torn_down(
+            "`claude -p` failed (exit 3221225786):"
+        ));
+        // An ordinary failure, and one App Control may have caused, still report.
+        for stderr in [
+            "`claude -p` failed (exit 1):\nAPI Error: 500",
+            "`codex exec` failed (exit 3221225794):",
+            "Usage: headroom learn [OPTIONS]",
+        ] {
+            assert!(
+                !super::learn_failure_agent_cli_torn_down(stderr),
+                "{stderr}"
+            );
+        }
     }
 
     #[test]
