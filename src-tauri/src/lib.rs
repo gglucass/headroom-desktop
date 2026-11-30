@@ -3693,9 +3693,12 @@ fn child_exit_is_session_teardown(status: &str) -> bool {
         Some(hex) => u32::from_str_radix(hex, 16).ok(),
         None => code.parse::<u32>().ok(),
     };
-    code.map(|c| c as i32).is_some_and(|c| {
-        c != crate::state::STATUS_DLL_INIT_FAILED && crate::state::is_session_teardown_exit(c)
-    })
+    code.map(|c| c as i32)
+        .is_some_and(child_code_is_session_teardown)
+}
+
+fn child_code_is_session_teardown(code: i32) -> bool {
+    code != crate::state::STATUS_DLL_INIT_FAILED && crate::state::is_session_teardown_exit(code)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9834,6 +9837,12 @@ fn learn_failure_agent_cli_torn_down(text: &str) -> bool {
         .is_some_and(|code| child_exit_is_session_teardown(&format!("exit code: {code}")))
 }
 
+fn learn_run_is_session_teardown(exit_code: Option<i32>, diagnosis: &str) -> bool {
+    // The outer process can also fail to initialize under App Control.
+    exit_code.is_some_and(child_code_is_session_teardown)
+        || learn_failure_agent_cli_torn_down(diagnosis)
+}
+
 /// The user-facing remedy for [`learn_failure_agent_api_error_line`].
 fn learn_agent_api_error_hint(agent: LearnAgent, line: &str) -> String {
     let (cli, command) = match agent {
@@ -10775,11 +10784,8 @@ fn execute_headroom_learn_run(
                 let agent_cli_outdated = learn_failure_is_agent_cli_outdated(diagnosis);
                 // Windows ending the session (a 3am update restart) killed the
                 // run mid-analysis; the next scan redoes it (RUST-QK).
-                let session_teardown = output
-                    .status
-                    .code()
-                    .is_some_and(crate::state::is_session_teardown_exit)
-                    || learn_failure_agent_cli_torn_down(diagnosis);
+                let session_teardown =
+                    learn_run_is_session_teardown(output.status.code(), diagnosis);
                 let user_env_condition = path_unreadable
                     || session_teardown
                     || agent_cli_outdated
@@ -17838,6 +17844,26 @@ Some unrelated content.
                 "{stderr}"
             );
         }
+    }
+
+    #[test]
+    fn learn_run_reports_dll_init_failure_from_either_process() {
+        use super::learn_run_is_session_teardown;
+
+        // App Control can end headroom learn itself before Python emits stderr.
+        assert!(!learn_run_is_session_teardown(
+            Some(crate::state::STATUS_DLL_INIT_FAILED),
+            ""
+        ));
+        assert!(!learn_run_is_session_teardown(
+            Some(1),
+            "LLM analysis failed: `codex exec` failed (exit 3221225794):"
+        ));
+        assert!(learn_run_is_session_teardown(Some(1073807364), ""));
+        assert!(learn_run_is_session_teardown(
+            Some(1),
+            "LLM analysis failed: `codex exec` failed (exit 1073807364):"
+        ));
     }
 
     #[test]
