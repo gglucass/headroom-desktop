@@ -10,9 +10,9 @@ type Model = {
 };
 
 // Runs the plugin's OpenCode 2.x setup against a fake model registry.
-async function routedModels(models: Model[]) {
+async function routedModels(models: Model[], proxyUrl = "http://127.0.0.1:6767") {
   const ctx = {
-    options: { proxyUrl: "http://127.0.0.1:6767" },
+    options: { proxyUrl },
     location: { project: { id: "proj" }, directory: "/tmp/proj" },
     model: {
       transform: async (fn: (registry: unknown) => void) =>
@@ -58,6 +58,21 @@ describe("OpenCode 2.x model routing", () => {
       },
     ]);
     expect(model.settings.baseURL).toBe("https://generativelanguage.googleapis.com/v1beta");
+    expect(model.headers).toBeUndefined();
+  });
+
+  it("leaves supported models on their upstream when the proxy URL uses an unsupported scheme", async () => {
+    const upstream = "https://openrouter.ai/api/v1";
+    const [model] = await routedModels([
+      {
+        providerID: "openrouter",
+        id: "anthropic/claude-sonnet-4.5",
+        package: "@opencode/ai/providers/openrouter",
+        settings: { baseURL: upstream },
+      },
+    ], "socks5://127.0.0.1:6767");
+
+    expect(model.settings.baseURL).toBe(upstream);
     expect(model.headers).toBeUndefined();
   });
 });

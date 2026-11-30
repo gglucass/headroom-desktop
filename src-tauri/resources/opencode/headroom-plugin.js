@@ -20071,8 +20071,11 @@ function shouldRoute(url2, proxy, excludeHosts, method, wireRoots = []) {
   return isLlmEndpointPath(url2.pathname, url2.origin, wireRoots);
 }
 function modelBaseRoutesThroughProxy(baseUrl, proxyUrl, excludeHosts = []) {
+  // Apply the same proxy URL validation as the fetch and Node request wrappers.
+  const proxy = usableProxyUrl(proxyUrl);
+  if (!proxy) return false;
   try {
-    return isRoutableUpstream(new URL(baseUrl), normalizeProxyUrl(proxyUrl), excludeHosts);
+    return isRoutableUpstream(new URL(baseUrl), proxy, excludeHosts);
   } catch {
     return false;
   }
