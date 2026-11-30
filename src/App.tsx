@@ -1431,7 +1431,7 @@ function DailySavingsChart({
                   domain to the data so the peak bucket fills the plot. */}
               <YAxis domain={[0, "dataMax"]} hide yAxisId="usd" />
               <YAxis domain={[0, "dataMax"]} hide yAxisId="tokens" />
-              <Tooltip content={(props) => <SavingsChartTooltip {...props} chartMode={chartMode} />} cursor={{ fill: "var(--fill-hover)" }} />
+              <Tooltip content={(props) => <SavingsChartTooltip {...props} chartMode={chartMode} />} cursor={{ fill: "var(--fill-hover)", stroke: "none" }} />
               {chartMode === "usd" && (
                 <>
                   <Bar
