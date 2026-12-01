@@ -6017,8 +6017,9 @@ fn strip_codex_headroom_provider_table(content: &str) -> String {
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.starts_with('[') && line.ends_with(']') {
                 // A new table header always ends any drop; it starts one only
-                // for our own provider name.
-                dropping = line == "[model_providers.headroom]";
+                // for our own provider name, however it is spelled.
+                dropping = toml_table_header_path(line)
+                    .is_some_and(|path| path == ["model_providers", "headroom"]);
                 return !dropping;
             }
             !dropping
@@ -6147,24 +6148,31 @@ fn configure_codex_provider_block() -> Result<(Vec<String>, Vec<String>, Vec<Cod
     // `existing` stays the on-disk text, so a recovered config always differs
     // from it and is written even when the render alone would be a no-op.
     let base = recover_zeroed_codex_config(&path, &existing);
+    // Notepad and PowerShell 5.1 save UTF-8 with a BOM, which TOML allows only
+    // at the very start; the render moves the first line down, so a kept BOM
+    // made the result invalid and Codex was never routed (RUST-XY).
+    let base = base.strip_prefix('\u{feff}').unwrap_or(&base);
 
     let preserved: Vec<CodexPreservedKey> = CODEX_ROOT_KEYS
         .iter()
-        .filter_map(|&(key, ours, entry)| {
-            Some((entry, codex_foreign_root_value(&base, key, ours)?))
-        })
+        .filter_map(|&(key, ours, entry)| Some((entry, codex_foreign_root_value(base, key, ours)?)))
         .collect();
-    let updated = render_codex_config(&base);
+    let updated = render_codex_config(base);
     if updated == existing {
         return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     // Never turn a config Codex loads into one it refuses (a duplicate root key
     // or table makes Codex reject the whole file): keep the user's file.
-    if base.parse::<toml::Value>().is_ok() && updated.parse::<toml::Value>().is_err() {
-        return Err(anyhow!(
-            "rendered {} is not valid TOML; refusing to overwrite",
-            path.display()
-        ));
+    // The error names keys and a position, never values: it goes to Sentry.
+    if base.parse::<toml::Value>().is_ok() {
+        if let Err(err) = updated.parse::<toml::Value>() {
+            return Err(anyhow!(
+                "rendered {} is not valid TOML ({}: {}); refusing to overwrite",
+                path.display(),
+                err.to_string().lines().next().unwrap_or_default(),
+                err.message()
+            ));
+        }
     }
 
     let backup = backup_if_exists(&path)?;
@@ -19522,6 +19530,47 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDe
         assert!(!toml.contains('\0'), "NULs survived:\n{toml:?}");
         toml.parse::<toml::Value>().expect("config parses");
         assert!(super::codex_provider_block_matches().unwrap());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn codex_config_saved_with_a_bom_is_routed_and_keeps_the_users_provider() {
+        // RUST-XY: a Windows config.toml saved as UTF-8 with a BOM parsed, but
+        // the render moved the BOM below the root block and was refused.
+        let home = TestHome::new();
+        fs::write(home.path().join(".zshrc"), "# user zshrc\n").unwrap();
+        let codex_dir = home.path().join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let config = codex_dir.join("config.toml");
+        fs::write(
+            &config,
+            "\u{feff}model_provider = \"gw\"\r\n[projects.'C:\\x']\r\ntrust_level = \"trusted\"\r\n",
+        )
+        .unwrap();
+
+        let (changed, _, preserved) = super::configure_codex_provider_block().unwrap();
+        assert_eq!(changed.len(), 1);
+        assert!(
+            preserved.iter().any(|(_, value)| value == "gw"),
+            "{preserved:?}"
+        );
+        let toml = fs::read_to_string(&config).unwrap();
+        let parsed: toml::Value = toml.parse().expect("rendered config parses");
+        assert_eq!(parsed["model_provider"].as_str(), Some("openai"));
+        assert!(super::codex_provider_block_matches().unwrap());
+    }
+
+    #[test]
+    fn render_codex_config_drops_a_quoted_headroom_provider_header() {
+        for header in [
+            "[model_providers.\"headroom\"]",
+            "[ model_providers.headroom ]",
+        ] {
+            let rendered = render_codex_config(&format!("{header}\nname = \"h\"\n"));
+            rendered
+                .parse::<toml::Value>()
+                .unwrap_or_else(|e| panic!("{header}: {e}\n{rendered}"));
+        }
     }
 
     #[test]
