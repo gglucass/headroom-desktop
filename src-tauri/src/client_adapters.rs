@@ -5740,6 +5740,9 @@ fn codex_marker_block(block_id: &str, body: &str) -> String {
 /// managed marker blocks, plus any orphan root keys an older (buggy) build may
 /// have left absorbed into a preceding table. Leaves all other content intact.
 fn strip_codex_managed_toml(content: &str) -> String {
+    // A resave while routed can add a BOM before the start marker. Drop it
+    // before stripping so restoring a gateway key cannot move it mid-file.
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     // Codex's TOML writer appends new tables *before* a trailing comment, and
     // our table block's closing marker is the last line of the file -- so
     // Codex-owned tables ([projects.*] trust, [hooks.state], [windows]) end up
@@ -19595,6 +19598,30 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDe
         let parsed: toml::Value = toml.parse().expect("rendered config parses");
         assert_eq!(parsed["model_provider"].as_str(), Some("openai"));
         assert!(super::codex_provider_block_matches().unwrap());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn disabling_codex_after_a_bom_resave_restores_a_readable_config() {
+        let home = TestHome::new();
+        fs::write(home.path().join(".zshrc"), "# user zshrc\n").unwrap();
+        let config = home.path().join(".codex/config.toml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            &config,
+            "model_provider = 'gateway'\n[model_providers.gateway]\nbase_url = 'https://gw.example/v1'\n",
+        )
+        .unwrap();
+        super::apply_client_setup("codex").unwrap();
+        let routed = fs::read_to_string(&config).unwrap();
+        fs::write(&config, format!("\u{feff}{routed}")).unwrap();
+
+        super::disable_client_setup("codex").unwrap();
+
+        let restored = fs::read_to_string(&config).unwrap();
+        let parsed: toml::Value = restored.parse().expect("disabled config parses");
+        assert_eq!(parsed["model_provider"].as_str(), Some("gateway"));
+        assert!(parsed["model_providers"].get("headroom").is_none());
     }
 
     #[test]
