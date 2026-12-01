@@ -17051,16 +17051,17 @@ fn exit_status_signal(status: &std::process::ExitStatus) -> Option<i32> {
 }
 
 /// Returns true when an `anyhow::Error` from a `headroom <subcommand>` shell-out
-/// looks like the venv is missing pinned dependencies — i.e. Python died with
-/// `ModuleNotFoundError` or `ImportError` before the CLI could run. This is the
-/// recovery signal for a partial install that left the receipt's
+/// looks like the venv is missing a pinned dependency or one of its data
+/// files. This is the recovery signal for a partial install that left the receipt's
 /// `requirementsLockSha256` stamped but the venv contents incomplete.
 fn looks_like_corrupt_venv_error(err: &anyhow::Error) -> bool {
     let Some(failure) = err.downcast_ref::<CommandFailure>() else {
         return false;
     };
     let stderr = failure.stderr.as_str();
-    stderr.contains("ModuleNotFoundError") || stderr.contains("ImportError")
+    stderr.contains("ModuleNotFoundError")
+        || stderr.contains("ImportError")
+        || !crate::missing_dependency_modules(stderr).is_empty()
 }
 
 /// Set the first time the startup path reinstalls the headroom wheel to repair
@@ -20211,6 +20212,19 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
              ImportError: cannot import name 'X' from partially initialized module 'Y'\n",
         );
         assert!(looks_like_corrupt_venv_error(&err));
+    }
+
+    #[test]
+    fn looks_like_corrupt_venv_error_matches_missing_package_data() {
+        let err = cmd_failure_with_stderr(
+            "FileNotFoundError: [Errno 2] No such file or directory: \
+             '/opt/venv/lib/python3.12/site-packages/litellm/tokenizers/anthropic_tokenizer.json'\n",
+        );
+        assert!(looks_like_corrupt_venv_error(&err));
+        let err = cmd_failure_with_stderr(
+            "FileNotFoundError: [Errno 2] No such file or directory: '/tmp/config.json'\n",
+        );
+        assert!(!looks_like_corrupt_venv_error(&err));
     }
 
     #[test]

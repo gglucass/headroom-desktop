@@ -4545,16 +4545,24 @@ pub(crate) fn is_missing_headroom_module_signal(text: &str) -> bool {
 /// Our own package and the base stdlib's `encodings` have their own repairs.
 pub(crate) fn missing_dependency_modules(text: &str) -> Vec<&str> {
     const MARKER: &str = "ModuleNotFoundError: No module named '";
-    const MISSING_FILE: &str = "FileNotFoundError: [Errno 2] No such file or directory: '";
+    const MISSING_FILE: &str = "FileNotFoundError: [Errno 2] No such file or directory: ";
     let mut modules: Vec<&str> = text
         .match_indices(MARKER)
         .filter_map(|(at, _)| text[at + MARKER.len()..].split(['\'', '.']).next())
         .chain(text.match_indices(MISSING_FILE).filter_map(|(at, _)| {
-            let path = text[at + MISSING_FILE.len()..].split('\'').next()?;
-            let (_, in_site_packages) = path.split_once("site-packages")?;
-            in_site_packages
-                .split(['/', '\\'])
-                .find(|part| !part.is_empty())
+            let quoted = text[at + MISSING_FILE.len()..].lines().next()?.trim_end();
+            // Python's filename repr uses double quotes when the path has
+            // an apostrophe and no double quotes.
+            let quote = quoted.chars().next()?;
+            if !matches!(quote, '\'' | '"') {
+                return None;
+            }
+            let path = quoted.strip_prefix(quote)?.strip_suffix(quote)?;
+            let mut parts = path.split(['/', '\\']).filter(|part| !part.is_empty());
+            parts.find(|part| *part == "site-packages")?;
+            let package = parts.next()?;
+            parts.next()?;
+            Some(package)
         }))
         .filter(|m| !m.is_empty() && !m.starts_with("headroom") && *m != "encodings")
         .collect();
@@ -19129,6 +19137,16 @@ Some unrelated content.
         ] {
             assert!(missing_dependency_modules(own).is_empty(), "for: {own}");
         }
+    }
+
+    #[test]
+    fn missing_dependency_modules_reads_python_quoted_package_paths() {
+        let tail = "FileNotFoundError: [Errno 2] No such file or directory: \
+                    \"/Users/O'Neil/site-packages-copy/venv/lib/python3.12/site-packages/litellm/tokenizer.json\"";
+        assert_eq!(missing_dependency_modules(tail), ["litellm"]);
+        let other = "FileNotFoundError: [Errno 2] No such file or directory: \
+                     '/tmp/site-packages-copy/config.json'";
+        assert!(missing_dependency_modules(other).is_empty());
     }
 
     #[test]
