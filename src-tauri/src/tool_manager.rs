@@ -24272,7 +24272,7 @@ Always run the linter first.
         fs::write(runtime.venv_dir.join("pyvenv.cfg"), b"").unwrap();
         assert!(manager.python_runtime_installed());
 
-        let err = std::process::Command::new(&venv_python)
+        let err = crate::proc::command(&venv_python)
             .spawn()
             .expect_err("a foreign-CPU binary must not start");
         assert!(super::is_wrong_cpu_type(&err), "{err}");
