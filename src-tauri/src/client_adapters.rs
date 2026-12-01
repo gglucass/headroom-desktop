@@ -6016,6 +6016,46 @@ fn strip_codex_root_keys(content: &str) -> String {
 /// Marker-wrapped copies are already gone by the time this runs
 /// ([`strip_codex_managed_toml`]), so this only sees unmarked leftovers.
 fn strip_codex_headroom_provider_table(content: &str) -> String {
+    #[derive(Deserialize)]
+    struct Config {
+        model_providers: Option<Providers>,
+    }
+
+    #[derive(Deserialize)]
+    struct Providers {
+        headroom: Option<toml::Spanned<toml::Value>>,
+    }
+
+    match toml::from_str::<Config>(content) {
+        Ok(config) => {
+            let Some(provider) = config
+                .model_providers
+                .and_then(|providers| providers.headroom)
+            else {
+                return content.to_string();
+            };
+            let span = provider.span();
+            let start = content[..span.start].rfind('\n').map_or(0, |at| at + 1);
+            let header = content[start..].lines().next().unwrap_or_default();
+            if !toml_table_header_path(header)
+                .is_some_and(|path| path == ["model_providers", "headroom"])
+            {
+                return content.to_string();
+            }
+            let end = content[span.end..]
+                .find('\n')
+                .map_or(content.len(), |at| span.end + at + 1);
+            let mut out = content.to_string();
+            out.replace_range(start..end, "");
+            return out;
+        }
+        // A valid TOML document can use a shape without a concrete provider
+        // span (e.g. an implicit parent table). Leave it for render validation.
+        Err(_) if content.parse::<toml::Table>().is_ok() => return content.to_string(),
+        // Keep the repair for malformed files with duplicate unmarked tables.
+        Err(_) => {}
+    }
+
     let mut dropping = false;
     content
         .lines()
@@ -19661,6 +19701,26 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDe
         assert_eq!(
             parsed["model_providers"]["gateway#team"]["name"].as_str(),
             Some("Team gateway")
+        );
+    }
+
+    #[test]
+    fn render_codex_config_preserves_table_headers_inside_multiline_values() {
+        let instructions = "[model_providers.\"headroom\"]\nKeep this instruction.\n\
+                            [projects.example]\nKeep this other instruction.\n";
+        let config = format!(
+            "developer_instructions = \"\"\"\n{instructions}\"\"\"\n\
+             [model_providers.headroom]\nname = 'old'\n"
+        );
+        let rendered = render_codex_config(&config);
+        let parsed: toml::Value = rendered.parse().unwrap();
+        assert_eq!(
+            parsed["developer_instructions"].as_str(),
+            Some(instructions)
+        );
+        assert_eq!(
+            parsed["model_providers"]["headroom"]["name"].as_str(),
+            Some("Headroom persistent proxy")
         );
     }
 
