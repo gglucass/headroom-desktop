@@ -4539,12 +4539,23 @@ pub(crate) fn is_missing_headroom_module_signal(text: &str) -> bool {
 /// install) takes a package out after the receipt was stamped, so the lock sha
 /// still matches, no maintenance plan re-syncs it, and every launch dies on
 /// the same import (RUST-BA on 0.9.30: `httpcore`, via `upstream_pinning`).
+/// A package that kept its modules but lost a data file it opens on import
+/// is the same torn install (RUST-XV: litellm without its
+/// `anthropic_tokenizer.json` went to the watchdog's full rebuild).
 /// Our own package and the base stdlib's `encodings` have their own repairs.
 pub(crate) fn missing_dependency_modules(text: &str) -> Vec<&str> {
     const MARKER: &str = "ModuleNotFoundError: No module named '";
+    const MISSING_FILE: &str = "FileNotFoundError: [Errno 2] No such file or directory: '";
     let mut modules: Vec<&str> = text
         .match_indices(MARKER)
         .filter_map(|(at, _)| text[at + MARKER.len()..].split(['\'', '.']).next())
+        .chain(text.match_indices(MISSING_FILE).filter_map(|(at, _)| {
+            let path = text[at + MISSING_FILE.len()..].split('\'').next()?;
+            let (_, in_site_packages) = path.split_once("site-packages")?;
+            in_site_packages
+                .split(['/', '\\'])
+                .find(|part| !part.is_empty())
+        }))
         .filter(|m| !m.is_empty() && !m.starts_with("headroom") && *m != "encodings")
         .collect();
     modules.sort_unstable();
@@ -19096,11 +19107,25 @@ Some unrelated content.
             ),
             ["google"]
         );
-        // Our own package and the base stdlib have their own repairs.
+        // RUST-XV: a package's own data file gone, on macOS and Windows.
+        for tail in [
+            "FileNotFoundError: [Errno 2] No such file or directory: '/Users/u/Library/\
+             Application Support/Headroom/headroom/runtime/venv/lib/python3.12/site-packages/\
+             litellm/litellm_core_utils/tokenizers/anthropic_tokenizer.json'",
+            "FileNotFoundError: [Errno 2] No such file or directory: 'C:\\\\Users\\\\u\\\\\
+             venv\\\\Lib\\\\site-packages\\\\litellm\\\\litellm_core_utils\\\\x.json'",
+        ] {
+            assert_eq!(missing_dependency_modules(tail), ["litellm"], "for: {tail}");
+        }
+        // Our own package and the base stdlib have their own repairs; a
+        // missing file outside site-packages is not a torn package.
         for own in [
             "ModuleNotFoundError: No module named 'headroom.providers.claude'",
             "ModuleNotFoundError: No module named 'encodings'",
             "ImportError: DLL load failed while importing onnxruntime_pybind11_state",
+            "FileNotFoundError: [Errno 2] No such file or directory: \
+             '/Users/u/venv/lib/python3.12/site-packages/headroom/data.json'",
+            "FileNotFoundError: [Errno 2] No such file or directory: '~\\\\AppData\\\\Local\\\\Temp\\\\x'",
         ] {
             assert!(missing_dependency_modules(own).is_empty(), "for: {own}");
         }
