@@ -4087,11 +4087,7 @@ impl ToolManager {
                     .join("logs")
                     .join(format!("proxy-{}.log", headroom_proxy_port()));
                 let wheel_log_from = std::fs::metadata(&wheel_log).map_or(0, |m| m.len());
-                let log_file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&log_path)
-                    .with_context(|| format!("opening {}", log_path.display()))?;
+                let log_file = open_log_for_append(&log_path)?;
 
                 // SIGUSR1 -> faulthandler dump of all Python threads into the
                 // proxy log (see SITECUSTOMIZE_PY). The dir holds nothing but
@@ -5297,11 +5293,7 @@ impl ToolManager {
         log_path: &Path,
     ) -> Result<KompressPrefetchOutcome> {
         rotate_log_if_large(log_path);
-        let log_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
-            .with_context(|| format!("opening {}", log_path.display()))?;
+        let log_file = open_log_for_append(log_path)?;
 
         let mut child = crate::proc::command(python)
             .arg("-c")
@@ -5401,11 +5393,7 @@ impl ToolManager {
             .with_context(|| format!("creating {}", logs_dir.display()))?;
         let log_path = logs_dir.join("tiktoken-prefetch.log");
         rotate_log_if_large(&log_path);
-        let log_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .with_context(|| format!("opening {}", log_path.display()))?;
+        let log_file = open_log_for_append(&log_path)?;
 
         let mut child = crate::proc::command(&python)
             .arg("-c")
@@ -13128,6 +13116,16 @@ fn log_tail(path: &Path, max_bytes: u64) -> String {
     let mut buf = Vec::new();
     let _ = f.read_to_end(&mut buf);
     String::from_utf8_lossy(&buf).trim().to_string()
+}
+
+/// Opens one of Headroom's own logs for a child's output. A log another
+/// account owns (Headroom run once under sudo, RUST-XX) is a machine fault:
+/// `env_fault` shows the Home banner and reports it once, and the note keeps
+/// every start that trips on it out of Sentry.
+pub(crate) fn open_log_for_append(path: &Path) -> Result<std::fs::File> {
+    let opened = OpenOptions::new().create(true).append(true).open(path);
+    let note = crate::env_fault::note(path, crate::env_fault::Op::Write, &opened);
+    opened.with_context(|| format!("opening {}{note}", path.display()))
 }
 
 fn rotate_log_if_large(path: &Path) {
