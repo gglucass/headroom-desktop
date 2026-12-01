@@ -2768,7 +2768,10 @@ fn toml_table_header_path(line: &str) -> Option<Vec<String>> {
     if !line.starts_with('[') {
         return None;
     }
-    let mut table = line.parse::<toml::Table>().ok()?;
+    toml_table_path(line.parse().ok()?)
+}
+
+fn toml_table_path(mut table: toml::Table) -> Option<Vec<String>> {
     let mut path = Vec::new();
     while let Some((key, value)) = table.into_iter().next() {
         path.push(key);
@@ -6017,13 +6020,20 @@ fn strip_codex_headroom_provider_table(content: &str) -> String {
     content
         .lines()
         .filter(|raw| {
+            // Let the TOML parser distinguish an inline comment from a `#`
+            // inside a quoted key. Array tables also end the previous table.
+            if raw.trim_start().starts_with('[') {
+                if let Ok(table) = raw.parse::<toml::Table>() {
+                    dropping = toml_table_path(table)
+                        .is_some_and(|path| path == ["model_providers", "headroom"]);
+                    return !dropping;
+                }
+            }
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.starts_with('[') && line.ends_with(']') {
-                // A new table header always ends any drop; it starts one only
-                // for our own provider name, however it is spelled.
-                dropping = toml_table_header_path(line)
-                    .is_some_and(|path| path == ["model_providers", "headroom"]);
-                return !dropping;
+                // Preserve malformed table-like lines from an existing file.
+                dropping = false;
+                return true;
             }
             !dropping
         })
@@ -19635,6 +19645,23 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDe
                 .parse::<toml::Value>()
                 .unwrap_or_else(|e| panic!("{header}: {e}\n{rendered}"));
         }
+    }
+
+    #[test]
+    fn render_codex_config_preserves_a_provider_with_hash_in_its_name() {
+        let rendered = render_codex_config(
+            "[model_providers.\"headroom\"] # obsolete\nname = 'old'\n\n\
+             [model_providers.\"gateway#team\"] # keep this provider\nname = 'Team gateway'\n",
+        );
+        let parsed: toml::Value = rendered.parse().unwrap();
+        assert_eq!(
+            parsed["model_providers"]["headroom"]["name"].as_str(),
+            Some("Headroom persistent proxy")
+        );
+        assert_eq!(
+            parsed["model_providers"]["gateway#team"]["name"].as_str(),
+            Some("Team gateway")
+        );
     }
 
     #[test]
