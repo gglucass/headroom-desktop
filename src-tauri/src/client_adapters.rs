@@ -10635,20 +10635,86 @@ fn hook_file_contains_command(path: &Path, command: &str) -> Result<bool> {
     Ok(raw.contains(&serde_json::to_string(command)?))
 }
 
-/// Exact JSON-string replacement preserves the plugin's formatting and becomes
-/// a no-op if upstream changes the command or schema.
-fn replace_oss_plugin_hook_command(path: &Path, from: &str, to: &str) -> Result<bool> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("reading OSS plugin hooks {}", path.display()))?;
-    serde_json::from_str::<Value>(&raw)
-        .with_context(|| format!("parsing OSS plugin hooks {}", path.display()))?;
-    let from = serde_json::to_string(from)?;
-    if !raw.contains(&from) {
-        return Ok(false);
+/// Replace the command and its shell matcher in a single write. Select matcher
+/// values by their role in the hook file and replace their raw JSON spans to
+/// preserve the rest of the formatting.
+fn rewrite_oss_plugin_hooks(path: &Path, absorb: bool) -> Result<(bool, bool)> {
+    use serde_json::value::RawValue;
+
+    #[derive(Deserialize, Default)]
+    struct HookFile<'a> {
+        #[serde(borrow, default)]
+        hooks: HookEvents<'a>,
     }
-    let updated = raw.replace(&from, &serde_json::to_string(to)?);
-    atomic_write(path, updated.as_bytes())?;
-    Ok(true)
+
+    #[derive(Deserialize, Default)]
+    struct HookEvents<'a> {
+        #[serde(rename = "PreToolUse", borrow, default)]
+        pre_tool_use: Vec<ShellHookGroup<'a>>,
+    }
+
+    #[derive(Deserialize)]
+    struct ShellHookGroup<'a> {
+        #[serde(borrow)]
+        matcher: Option<&'a RawValue>,
+        #[serde(default)]
+        hooks: Vec<Value>,
+    }
+
+    let mut raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading OSS plugin hooks {}", path.display()))?;
+    let file: HookFile<'_> = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing OSS plugin hooks {}", path.display()))?;
+    let shell = serde_json::to_string(OSS_PLUGIN_SHELL_MATCHER)?;
+    let inert = serde_json::to_string(OSS_PLUGIN_MANAGED_MATCHER)?;
+    let mut matcher_changes = Vec::new();
+    let mut managed_matcher = false;
+    for group in file.hooks.pre_tool_use {
+        let Some(matcher) = group.matcher.map(RawValue::get) else {
+            continue;
+        };
+        let belongs_to_headroom = !group.hooks.is_empty()
+            && group.hooks.iter().all(|hook| {
+                hook["type"] == "command"
+                    && matches!(
+                        hook["command"].as_str(),
+                        Some(OSS_PLUGIN_HOOK_COMMAND | OSS_PLUGIN_MANAGED_COMMAND)
+                    )
+            });
+        let disable_matcher = absorb && belongs_to_headroom;
+        let replacement = match (matcher, disable_matcher) {
+            (value, true) if value == shell => &inert,
+            (value, false) if value == inert => &shell,
+            _ => {
+                managed_matcher |= matcher == inert;
+                continue;
+            }
+        };
+        managed_matcher |= disable_matcher;
+        let start = matcher.as_ptr() as usize - raw.as_ptr() as usize;
+        matcher_changes.push((start, matcher.len(), replacement));
+    }
+    matcher_changes.sort_unstable_by_key(|&(start, ..)| start);
+    let mut changed = !matcher_changes.is_empty();
+    for (start, len, replacement) in matcher_changes.into_iter().rev() {
+        raw.replace_range(start..start + len, replacement);
+    }
+
+    let bare = serde_json::to_string(OSS_PLUGIN_HOOK_COMMAND)?;
+    let managed = serde_json::to_string(OSS_PLUGIN_MANAGED_COMMAND)?;
+    let (from, to) = if absorb {
+        (&bare, &managed)
+    } else {
+        (&managed, &bare)
+    };
+    if raw.contains(from) {
+        raw = raw.replace(from, to);
+        changed = true;
+    }
+    if changed {
+        atomic_write(path, raw.as_bytes())?;
+    }
+    Ok((changed, managed_matcher || raw.contains(&managed)))
 }
 
 /// True when a real open-source `headroom` CLI exists for the plugin hook to
@@ -10718,7 +10784,6 @@ fn absorb_oss_plugin_with_cli_on_path(cli_on_path: bool) -> bool {
 /// Neutralize or restore the exact OSS hook command. The receipt retains cache
 /// paths after plugin removal, so uninstall can still restore inactive caches.
 fn reconcile_oss_plugin_hooks(current_hooks: &[PathBuf], absorb: bool) -> (bool, Vec<String>) {
-    let managed = OSS_PLUGIN_MANAGED_COMMAND;
     let mut hooks = match load_oss_plugin_hook_receipt() {
         Ok(hooks) => hooks,
         Err(err) => {
@@ -10762,46 +10827,18 @@ fn reconcile_oss_plugin_hooks(current_hooks: &[PathBuf], absorb: bool) -> (bool,
                 continue;
             }
         }
-        let result = if absorb {
-            // The matcher only goes where the command is ours, which also
-            // reaches files an earlier build already set to `exit 0`.
-            replace_oss_plugin_hook_command(&path, OSS_PLUGIN_HOOK_COMMAND, managed).and_then(
-                |swapped| {
-                    Ok(hook_file_contains_command(&path, managed)?
-                        && replace_oss_plugin_hook_command(
-                            &path,
-                            OSS_PLUGIN_SHELL_MATCHER,
-                            OSS_PLUGIN_MANAGED_MATCHER,
-                        )?
-                        || swapped)
-                },
-            )
-        } else {
-            replace_oss_plugin_hook_command(&path, managed, OSS_PLUGIN_HOOK_COMMAND).and_then(
-                |swapped| {
-                    Ok(replace_oss_plugin_hook_command(
-                        &path,
-                        OSS_PLUGIN_MANAGED_MATCHER,
-                        OSS_PLUGIN_SHELL_MATCHER,
-                    )? || swapped)
-                },
-            )
-        };
-        match result {
-            Ok(true) => changed.push(path.display().to_string()),
-            Ok(false) => {}
-            Err(err) => log::warn!("oss plugin hook: {err:#}"),
-        }
-        match hook_file_contains_command(&path, managed).and_then(|cmd| {
-            Ok(cmd || hook_file_contains_command(&path, OSS_PLUGIN_MANAGED_MATCHER)?)
-        }) {
-            Ok(true) => still_managed.push(path),
-            Ok(false) => {}
-            Err(err) => {
-                log::warn!("oss plugin hook: {err:#}");
-                if !absorb {
+        match rewrite_oss_plugin_hooks(&path, absorb) {
+            Ok((rewritten, managed)) => {
+                if rewritten {
+                    changed.push(path.display().to_string());
+                }
+                if managed {
                     still_managed.push(path);
                 }
+            }
+            Err(err) => {
+                log::warn!("oss plugin hook: {err:#}");
+                still_managed.push(path);
             }
         }
     }
@@ -24046,6 +24083,44 @@ sys.exit(3)
         let raw = fs::read_to_string(&hooks).unwrap();
         assert!(!raw.contains(super::OSS_PLUGIN_SHELL_MATCHER));
         assert!(raw.contains(super::OSS_PLUGIN_MANAGED_MATCHER));
+    }
+
+    #[test]
+    fn oss_hook_absorption_preserves_unrelated_shell_hooks() {
+        let home = TestHome::new();
+        let hooks = seed_oss_plugin(home.path(), "headroom@headroom-marketplace");
+        let original: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+        let mut original = original;
+        let unrelated = json!({
+            "matcher": super::OSS_PLUGIN_SHELL_MATCHER,
+            "hooks": [{ "type": "command", "command": "check-before-tool" }]
+        });
+        let pre_tool = original["hooks"]["PreToolUse"].as_array_mut().unwrap();
+        pre_tool.push(unrelated.clone());
+        let mut mixed = unrelated.clone();
+        mixed["hooks"].as_array_mut().unwrap().push(json!({
+            "type": "command", "command": super::OSS_PLUGIN_HOOK_COMMAND
+        }));
+        pre_tool.push(mixed);
+        original["description"] = json!(super::OSS_PLUGIN_SHELL_MATCHER);
+        fs::write(&hooks, original.to_string()).unwrap();
+
+        assert!(super::absorb_oss_plugin_with_cli_on_path(false));
+        let managed: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+        assert_eq!(managed["description"], original["description"]);
+        assert_eq!(managed["hooks"]["PreToolUse"][1], unrelated);
+        assert_eq!(
+            managed["hooks"]["PreToolUse"][2]["matcher"],
+            unrelated["matcher"]
+        );
+        assert_eq!(
+            managed["hooks"]["PreToolUse"][2]["hooks"][1]["command"],
+            super::OSS_PLUGIN_MANAGED_COMMAND
+        );
+
+        assert!(!super::absorb_oss_plugin_with_cli_on_path(true));
+        let restored: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+        assert_eq!(restored, original);
     }
 
     #[test]
