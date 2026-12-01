@@ -3355,21 +3355,25 @@ fn note_codex_prompt_outcome(
     );
 }
 
-/// The newest Python traceback in a backend log tail: its last `Traceback
-/// (most recent call last):`, the indented frames under it and the exception
-/// line, secrets redacted, the innermost 4 KB. Nothing else leaves the machine,
-/// because the log can quote requests (`--log-messages`), and neither do the
-/// lines a multi-line exception message runs on to.
+/// Extract filenames, frame locations and the exception class. Python can
+/// include request data in exception messages and source excerpts.
 fn newest_traceback(log: &str) -> Option<String> {
     const HEADER: &str = "Traceback (most recent call last):";
-    let mut block = vec![HEADER];
-    for line in log[log.rfind(HEADER)?..].lines().skip(1) {
-        if line.starts_with(char::is_whitespace) {
-            block.push(line);
+    let lines: Vec<_> = log.lines().collect();
+    let from = lines
+        .iter()
+        .rposition(|line| line.trim().trim_start_matches("| ") == HEADER)?;
+    let mut block = String::from(HEADER);
+    for &line in &lines[from + 1..] {
+        let line = line.trim_start().strip_prefix("| ").unwrap_or(line);
+        if let Some(frame) = traceback_frame(line) {
+            block.push('\n');
+            block.push_str(&frame);
             continue;
         }
-        // `pkg.ClassName: message`. A wheel log record opens with its
-        // timestamp and a uvicorn one with an upper-case level: neither passes.
+        if line.starts_with(char::is_whitespace) {
+            continue;
+        }
         let name = line.split_once(':').map_or(line, |(name, _)| name);
         if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             && name
@@ -3377,12 +3381,32 @@ fn newest_traceback(log: &str) -> Option<String> {
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
             && name.chars().any(|c| c.is_ascii_lowercase())
         {
-            block.push(line);
+            block.push('\n');
+            block.push_str(name);
+            return Some(crate::tail_bytes_for_sentry(&block, 4096));
         }
         break;
     }
-    let block = crate::tool_manager::redact_sensitive(&block.join("\n"));
-    Some(crate::tail_bytes_for_sentry(&block, 4096))
+    None
+}
+
+fn traceback_frame(line: &str) -> Option<String> {
+    let (path, location) = line.strip_prefix("  File \"")?.split_once("\", line ")?;
+    let (number, function) = location.split_once(", in ")?;
+    let file = path.rsplit(['/', '\\']).next()?;
+    if file.is_empty()
+        || !file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.<>-".contains(&b))
+        || number.parse::<u32>().is_err()
+        || function.is_empty()
+        || !function
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.<>".contains(&b))
+    {
+        return None;
+    }
+    Some(format!("  File \"{file}\", line {number}, in {function}"))
 }
 
 /// A status the user saw as a failed request, for the per-day
@@ -8471,8 +8495,7 @@ mod tests {
         assert_eq!(
             newest_traceback(log).as_deref(),
             Some(
-                "Traceback (most recent call last):\n  File \"b.py\", line 2, in b\n    \
-                 call(\"[REDACTED]\")\npydantic_core.ValidationError: 1 validation error for Body"
+                "Traceback (most recent call last):\n  File \"b.py\", line 2, in b\npydantic_core.ValidationError"
             )
         );
         // An exception group indents its own exception line; the next record is not one.
@@ -8480,6 +8503,23 @@ mod tests {
             | OSError: boom\n    +------\nINFO:     127.0.0.1:5000 - \"POST /v1/responses HTTP/1.1\" 500\n";
         assert!(!newest_traceback(group).unwrap().contains("INFO"));
         assert_eq!(newest_traceback("2026-11-30 - INFO - fine\n"), None);
+    }
+
+    #[test]
+    fn newest_traceback_omits_request_data_from_exception_messages() {
+        for prefix in ["", "    | "] {
+            let log = format!(
+                "{prefix}Traceback (most recent call last):\n\
+                 {prefix}  File \"/Users/private-folder/b.py\", line 2, in handler\n\
+                 {prefix}    raise ValueError(f'Bad prompt: {{prompt}}')\n\
+                 {prefix}ValueError: Bad prompt: confidential project details\n\
+                 {prefix}    More confidential details\n"
+            );
+            assert_eq!(
+                newest_traceback(&log).as_deref(),
+                Some("Traceback (most recent call last):\n  File \"b.py\", line 2, in handler\nValueError")
+            );
+        }
     }
 
     /// Line shapes from wheel 0.41.0's streaming, passthrough and buffered paths.
