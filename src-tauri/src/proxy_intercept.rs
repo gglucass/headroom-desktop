@@ -7389,9 +7389,8 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn codex_websocket_handshake_gets_426_when_it_would_go_direct() {
-        let (probe, dead_backend_addr) = bind_ephemeral().await;
-        drop(probe);
-        backend_port::set(dead_backend_addr.port());
+        // Port 1: see intercept_falls_back_direct_when_backend_is_unreachable.
+        backend_port::set(1);
         let (intercept_addr, run_task) = start_plain_intercept().await;
 
         let mut client = connect_with_retry(intercept_addr).await;
@@ -7458,11 +7457,10 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn intercept_falls_back_direct_when_backend_is_unreachable() {
-        // Pick a backend port that nothing is listening on. Bind+immediately
-        // drop a listener to grab a free port, then connect attempts will fail.
-        let (probe, dead_backend_addr) = bind_ephemeral().await;
-        drop(probe);
-        backend_port::set(dead_backend_addr.port());
+        // A backend port nothing listens on. Port 1, not a freed ephemeral
+        // port: under nextest a parallel test process's bind(0) can take that
+        // port back, and its listener then answers in place of the fallback.
+        backend_port::set(1);
 
         // Mock upstream: answers 200 to whatever arrives. API traffic must
         // land here (per-request direct fallback) instead of getting a 502.
@@ -9348,10 +9346,8 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn bypass_returns_502_when_upstream_unreachable() {
-        // Bind+drop to grab a free port nothing is listening on.
-        let (probe, dead_addr) = bind_ephemeral().await;
-        drop(probe);
-        let upstream_base = format!("http://127.0.0.1:{}", dead_addr.port());
+        // Port 1, for the reason in intercept_falls_back_direct_when_backend_is_unreachable.
+        let upstream_base = "http://127.0.0.1:1".to_string();
 
         let token_slot: SharedToken = Arc::new(Mutex::new(None));
         let intercept_listener = TcpListener::bind("127.0.0.1:0")
