@@ -10282,7 +10282,7 @@ fn ensure_executable(file_path: &Path) -> Result<()> {
     // A hook another account owns (Headroom once run with sudo) refuses chmod
     // even when the mode is already right, which failed the whole RTK and
     // markitdown refresh on every launch (RUST-XZ, RUST-Y1).
-    if permissions.mode() & 0o777 == 0o755 {
+    if permissions.mode() & 0o7777 == 0o755 {
         return Ok(());
     }
     permissions.set_mode(0o755);
@@ -14182,6 +14182,33 @@ print(settings({"cwd": sys.argv[2]}) is None)
         assert_eq!(changed, (false, None));
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_if_changed_normalizes_an_unchanged_hook_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("create root");
+        let path = root.path().join("headroom-markitdown-read.sh");
+        let body = "#!/bin/sh\necho headroom\n";
+        fs::write(&path, body).expect("write hook file");
+        // The sticky bit can be set without set-ID privileges.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o1755)).expect("chmod");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o1755
+        );
+
+        assert_eq!(
+            write_file_if_changed(&path, body, true).unwrap(),
+            (false, None)
+        );
+
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
     }
 
     /// RUST-XZ/Y1: an unchanged hook another account owns refused the no-op
