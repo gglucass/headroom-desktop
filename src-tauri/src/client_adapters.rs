@@ -10256,14 +10256,7 @@ fn write_file_if_changed(
     if existing.as_deref() == Some(content) {
         #[cfg(unix)]
         if executable {
-            use std::os::unix::fs::PermissionsExt;
-
-            let mut permissions = std::fs::metadata(file_path)
-                .with_context(|| format!("reading {}", file_path.display()))?
-                .permissions();
-            permissions.set_mode(0o755);
-            std::fs::set_permissions(file_path, permissions)
-                .with_context(|| format!("chmod {}", file_path.display()))?;
+            ensure_executable(file_path)?;
         }
         return Ok((false, None));
     }
@@ -10273,17 +10266,28 @@ fn write_file_if_changed(
 
     #[cfg(unix)]
     if executable {
-        use std::os::unix::fs::PermissionsExt;
-
-        let mut permissions = std::fs::metadata(file_path)
-            .with_context(|| format!("reading {}", file_path.display()))?
-            .permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(file_path, permissions)
-            .with_context(|| format!("chmod {}", file_path.display()))?;
+        ensure_executable(file_path)?;
     }
 
     Ok((true, backup))
+}
+
+#[cfg(unix)]
+fn ensure_executable(file_path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut permissions = std::fs::metadata(file_path)
+        .with_context(|| format!("reading {}", file_path.display()))?
+        .permissions();
+    // A hook another account owns (Headroom once run with sudo) refuses chmod
+    // even when the mode is already right, which failed the whole RTK and
+    // markitdown refresh on every launch (RUST-XZ, RUST-Y1).
+    if permissions.mode() & 0o777 == 0o755 {
+        return Ok(());
+    }
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(file_path, permissions)
+        .with_context(|| format!("chmod {}", file_path.display()))
 }
 
 fn remove_shell_block(shell_targets: &[PathBuf], block_id: &str) -> Result<()> {
@@ -14178,6 +14182,36 @@ print(settings({"cwd": sys.argv[2]}) is None)
         assert_eq!(changed, (false, None));
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// RUST-XZ/Y1: an unchanged hook another account owns refused the no-op
+    /// chmod. An immutable file refuses chmod the same way (EPERM).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn write_file_if_changed_leaves_an_executable_hook_it_cannot_chmod_alone() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = unique_temp_dir("headroom-write-file-immutable");
+        fs::create_dir_all(&root).expect("create root");
+        let path = root.join("headroom-markitdown-read.sh");
+        let body = "#!/bin/sh\necho headroom\n";
+        fs::write(&path, body).expect("write hook file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            unsafe { libc::chflags(c_path.as_ptr(), libc::UF_IMMUTABLE) },
+            0
+        );
+
+        let result = write_file_if_changed(&path, body, true);
+
+        unsafe { libc::chflags(c_path.as_ptr(), 0) };
+        let _ = fs::remove_dir_all(root);
+        assert_eq!(
+            result.expect("unchanged hook needs no chmod"),
+            (false, None)
+        );
     }
 
     #[test]
