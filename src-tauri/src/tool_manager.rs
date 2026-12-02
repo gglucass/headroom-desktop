@@ -2117,7 +2117,7 @@ fn receipt_requires_atomic_rebuild(previous_version: &str) -> bool {
         None => true,
     }
 }
-const RTK_VERSION: &str = "1.2.0";
+const RTK_VERSION: &str = "1.2.1";
 const MARKITDOWN_PINNED_VERSION: &str = "0.1.9";
 const SERENA_PINNED_VERSION: &str =
     serena_pinned_version(cfg!(all(target_os = "macos", target_arch = "x86_64")));
@@ -2697,15 +2697,15 @@ fn fetch_plugin_version(repo: &str) -> Option<String> {
     manifest.get("version")?.as_str().map(str::to_string)
 }
 const RTK_SHA256_MACOS_AARCH64: &str =
-    "1959bd6d89a729ccdee176b7141490bbe750820f032c74f29a752576f2495254";
+    "5a37e5e8e016b559597024900e7b21cff7a0015aa189ac6ac80d461cbb4be65b";
 const RTK_SHA256_MACOS_X86_64: &str =
-    "48f8cee63ae0b4853f9a77d7839e62ffcca18ef88c408f8a93d4e69986b1ab82";
+    "5e39ee8c4613c798f8d62868d4851bacca5aefcc134301052841e458ed71c797";
 const RTK_SHA256_LINUX_AARCH64: &str =
-    "6d176358458801879b445f1b420e3a9b47d2f0898b4c590f99ff94518654091c";
+    "fc585049fd24e0a603afdedb3a7a1beb3f64032d6c7ccbd5b50e73ab92e610a9";
 const RTK_SHA256_LINUX_X86_64: &str =
-    "a28407dc13038bdc9c2a1f5a047b0c636e0c1d495b15523576e2adb992a06a17";
+    "44aa460c4827d206d11405c652832c9f7082edccfbc3a9f15a69a851e8a9e8b4";
 const RTK_SHA256_WINDOWS_X86_64: &str =
-    "d105aaaa55822252f04ac28989e9069c1ea61755ca561940d887cb0b89c785fc";
+    "43124168ec0733b50f7e9e1f1b994ced9b0693b9e92281428f64990c308bf1c8";
 const PYTHON_STANDALONE_RELEASE: &str = "20251014";
 const PYTHON_SHA256_MACOS_AARCH64: &str =
     "84cb7acbf75264982c8bdd818bfa1ff0f1eb76007b48a5f3e01d28633b46afdf";
