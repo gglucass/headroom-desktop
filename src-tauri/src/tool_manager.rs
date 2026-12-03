@@ -9327,7 +9327,17 @@ impl ToolManager {
         });
         match moved {
             Ok(()) => log::info!("serena moved to the python.exe launch"),
-            Err(err) => log::warn!("moving serena to the python.exe launch failed: {err:#}"),
+            Err(err) => {
+                let level = if mcp_helper_refused_by_os(&err) {
+                    log::Level::Info
+                } else {
+                    log::Level::Warn
+                };
+                log::log!(
+                    level,
+                    "moving serena to the python.exe launch failed: {err:#}"
+                )
+            }
         }
     }
 
@@ -9569,7 +9579,19 @@ impl ToolManager {
             .and_then(|package| self.write_context7_receipt(true, package))
         {
             Ok(()) => log::info!("context7 moved to the hosted server"),
-            Err(err) => log::warn!("moving context7 to the hosted server failed: {err:#}"),
+            // The OS refusing the agent's config write (RUST-Y5) is the
+            // machine's; the old entry keeps working.
+            Err(err) => {
+                let level = if mcp_helper_refused_by_os(&err) {
+                    log::Level::Info
+                } else {
+                    log::Level::Warn
+                };
+                log::log!(
+                    level,
+                    "moving context7 to the hosted server failed: {err:#}"
+                )
+            }
         }
     }
 
@@ -16898,6 +16920,32 @@ fn is_outdated_claude_manifest(err: &anyhow::Error) -> bool {
 /// parse, or the Headroom block holds entries...`, same class. One real
 /// failure beside it still reports.
 fn mcp_helper_failed_on_user_config(stderr: &str) -> bool {
+    mcp_helper_failed_only_on(
+        stderr,
+        &[
+            " is not valid TOML",
+            " is not valid JSON",
+            " does not parse, or the Headroom block holds",
+        ],
+    )
+}
+
+/// True when every registrar an MCP helper names failed because the OS refused
+/// its write (`claude: could not write ~/.claude.json: [Errno 1] Operation not
+/// permitted`: an immutable flag, privacy protection or security software;
+/// RUST-Y5). No release of ours grants that, and the agent keeps its old entry.
+fn mcp_helper_refused_by_os(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<CommandFailure>().is_some_and(|failure| {
+        mcp_helper_failed_only_on(
+            &failure.stderr,
+            &[": [Errno 1] ", ": [Errno 13] ", ": [WinError 5] "],
+        )
+    })
+}
+
+/// Whether every `<agent>: <why>` failure on the helper's exit line carries one
+/// of `reasons`.
+fn mcp_helper_failed_only_on(stderr: &str, reasons: &[&str]) -> bool {
     let Some(line) = stderr.lines().rev().find(|line| !line.trim().is_empty()) else {
         return false;
     };
@@ -16907,15 +16955,11 @@ fn mcp_helper_failed_on_user_config(stderr: &str) -> bool {
             usize::from(line.starts_with(name)) + line.matches(&format!("; {name}")).count()
         })
         .sum();
-    let unparseable = [
-        " is not valid TOML",
-        " is not valid JSON",
-        " does not parse, or the Headroom block holds",
-    ]
-    .iter()
-    .map(|reason| line.matches(reason).count())
-    .sum::<usize>();
-    failures > 0 && failures == unparseable
+    let matched = reasons
+        .iter()
+        .map(|reason| line.matches(reason).count())
+        .sum::<usize>();
+    failures > 0 && failures == matched
 }
 
 /// First Claude Code release with `claude plugin marketplace add`. 2.0.12-2.0.15
@@ -20725,6 +20769,32 @@ print(ctx.params["intercept_tool_results"], snapshot.is_enabled("tool_result_int
         assert!(!user_config(&format!("{toml}; claude: removal failed")));
         assert!(!user_config("codex: removal failed"));
         assert!(!user_config(""));
+    }
+
+    #[test]
+    fn mcp_helper_refused_by_the_os_is_told_apart() {
+        let failed = |stderr: &str| {
+            anyhow::Error::new(CommandFailure {
+                program: "python3".into(),
+                args: vec!["-c".into(), super::CONTEXT7_MCP_HELPER.into()],
+                stdout: "claude: failed\ncodex: already\n".into(),
+                stderr: stderr.into(),
+                exit_code: Some(1),
+                signal: None,
+            })
+            .context("Adding Context7 to your agents failed: see the log")
+        };
+        let refused = |stderr: &str| super::mcp_helper_refused_by_os(&failed(stderr));
+        // RUST-Y5, the wheel's registrar wording.
+        let eperm = "claude: could not write /Users/u/.claude.json: [Errno 1] Operation not permitted: '/Users/u/..claude.json.a3hg4mlx.tmp'";
+        assert!(refused(&format!("{eperm}\n")));
+        let win = r"codex: could not write C:\Users\u\.codex\config.toml: [WinError 5] Access is denied: 'C:\Users\u\.codex\config.toml.tmp'";
+        assert!(refused(&format!("{eperm}; {win}")));
+        assert!(!refused(&format!("{eperm}; grok: removal failed")));
+        assert!(!refused("claude: removal failed"));
+        assert!(!super::mcp_helper_refused_by_os(&anyhow::anyhow!(
+            "{eperm}"
+        )));
     }
 
     #[test]
