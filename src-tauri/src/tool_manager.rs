@@ -2180,11 +2180,19 @@ const CODEBASE_MEMORY_SHA256_WINDOWS_X86_64: &str =
 /// Serena's CLI cold-imports its full LSP stack; first run on a slow disk can
 /// take tens of seconds.
 const SERENA_SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(60);
-/// `keep_markers`, which every MCP helper below calls before it removes or
-/// replaces an entry the ledger says Headroom installed (see its docstring).
-macro_rules! mcp_helper_keep_markers {
+/// Shared Python functions for the managed add-on registrars.
+macro_rules! mcp_helper_prelude {
     () => {
-        r##"import sys
+        r##"import json
+import sys
+
+
+def exit_on_failures(failures):
+    if failures:
+        # Preserve the individual results even when a CLI error spans several
+        # lines or a user-controlled path contains the display separator.
+        print("headroom-mcp-failures: " + json.dumps(failures))
+        sys.exit("; ".join(f"{name}: {detail}" for name, detail in failures))
 
 
 def keep_markers(registrar, name):
@@ -2268,10 +2276,8 @@ def keep_markers(registrar, name):
 /// ever overwritten or removed — a user-managed serena entry is left alone.
 /// argv: `register <command> <uvx or ""> [<launch args>...]` | `unregister`.
 const SERENA_MCP_HELPER: &str = concat!(
-    mcp_helper_keep_markers!(),
+    mcp_helper_prelude!(),
     r#"
-import sys
-
 from headroom.mcp_registry import (
     ClaudeRegistrar,
     CodexRegistrar,
@@ -2319,7 +2325,7 @@ for registrar, context in ((ClaudeRegistrar(), "claude-code"), (CodexRegistrar()
         if result.status == RegisterStatus.REGISTERED:
             record_install(registrar.name, spec)
         elif result.status == RegisterStatus.FAILED:
-            failures.append(f"{registrar.name}: {result.detail}")
+            failures.append((registrar.name, result.detail))
         print(f"{registrar.name}: {result.status.value}")
     else:
         current = registrar.get_server("serena")
@@ -2334,9 +2340,8 @@ for registrar, context in ((ClaudeRegistrar(), "claude-code"), (CodexRegistrar()
             clear_install(registrar.name, "serena")
             print(f"{registrar.name}: removed")
         else:
-            failures.append(f"{registrar.name}: removal failed")
-if failures:
-    sys.exit("; ".join(failures))
+            failures.append((registrar.name, "removal failed"))
+exit_on_failures(failures)
 "#
 );
 /// Same ledger-guarded register/unregister flow as `SERENA_MCP_HELPER`, for
@@ -2348,11 +2353,10 @@ if failures:
 /// this process teaches them the URL form each agent's config uses.
 /// argv: `register <url> [<script>]` | `unregister`.
 const CONTEXT7_MCP_HELPER: &str = concat!(
-    mcp_helper_keep_markers!(),
+    mcp_helper_prelude!(),
     r#"
 import dataclasses
 import re
-import sys
 
 from headroom.mcp_registry import (
     ClaudeRegistrar,
@@ -2500,7 +2504,7 @@ for registrar in (ClaudeRegistrar(), CodexRegistrar(), GrokRegistrar(), Opencode
         if result.status == RegisterStatus.REGISTERED:
             record_install(registrar.name, spec)
         elif result.status == RegisterStatus.FAILED:
-            failures.append(f"{registrar.name}: {result.detail}")
+            failures.append((registrar.name, result.detail))
         print(f"{registrar.name}: {result.status.value}")
     else:
         current = registrar.get_server("context7")
@@ -2515,9 +2519,8 @@ for registrar in (ClaudeRegistrar(), CodexRegistrar(), GrokRegistrar(), Opencode
             clear_install(registrar.name, "context7")
             print(f"{registrar.name}: removed")
         else:
-            failures.append(f"{registrar.name}: removal failed")
-if failures:
-    sys.exit("; ".join(failures))
+            failures.append((registrar.name, "removal failed"))
+exit_on_failures(failures)
 "#
 );
 /// Same ledger-guarded register/unregister flow as `SERENA_MCP_HELPER`, for
@@ -2525,10 +2528,8 @@ if failures:
 /// into Headroom's managed tools dir so uninstalling removes them too.
 /// argv: `register <binary> <cache-dir>` | `unregister`.
 const CODEBASE_MEMORY_MCP_HELPER: &str = concat!(
-    mcp_helper_keep_markers!(),
+    mcp_helper_prelude!(),
     r#"
-import sys
-
 from headroom.mcp_registry import (
     ClaudeRegistrar,
     CodexRegistrar,
@@ -2564,7 +2565,7 @@ for registrar in (ClaudeRegistrar(), CodexRegistrar(), GrokRegistrar(), Opencode
         if result.status == RegisterStatus.REGISTERED:
             record_install(registrar.name, spec)
         elif result.status == RegisterStatus.FAILED:
-            failures.append(f"{registrar.name}: {result.detail}")
+            failures.append((registrar.name, result.detail))
         print(f"{registrar.name}: {result.status.value}")
     else:
         current = registrar.get_server("codebase-memory")
@@ -2579,9 +2580,8 @@ for registrar in (ClaudeRegistrar(), CodexRegistrar(), GrokRegistrar(), Opencode
             clear_install(registrar.name, "codebase-memory")
             print(f"{registrar.name}: removed")
         else:
-            failures.append(f"{registrar.name}: removal failed")
-if failures:
-    sys.exit("; ".join(failures))
+            failures.append((registrar.name, "removal failed"))
+exit_on_failures(failures)
 "#
 );
 /// A marketplace plugin addon installed through the host CLIs' own
@@ -9566,8 +9566,7 @@ impl ToolManager {
 
     /// Installs from before the hosted entry run `cmd /c npx -y ...` or
     /// `node <script>`; an enabled one moves over at launch, and a Grok still
-    /// without its package retries. A failure keeps the old entry working, and
-    /// the next launch tries again.
+    /// without its package retries. The next launch retries a failed move.
     pub fn ensure_context7_registration(&self) {
         let _lifecycle = CONTEXT7_LIFECYCLE.lock();
         let grok = grok_home_present();
@@ -9579,8 +9578,6 @@ impl ToolManager {
             .and_then(|package| self.write_context7_receipt(true, package))
         {
             Ok(()) => log::info!("context7 moved to the hosted server"),
-            // The OS refusing the agent's config write (RUST-Y5) is the
-            // machine's; the old entry keeps working.
             Err(err) => {
                 let level = if mcp_helper_refused_by_os(&err) {
                     log::Level::Info
@@ -9826,7 +9823,7 @@ impl ToolManager {
         result.map_err(|err| {
             let user_config = err
                 .downcast_ref::<CommandFailure>()
-                .is_some_and(|failure| mcp_helper_failed_on_user_config(&failure.stderr));
+                .is_some_and(mcp_helper_failed_on_user_config);
             let reason = err
                 .downcast_ref::<CommandFailure>()
                 .and_then(|failure| {
@@ -16912,54 +16909,60 @@ fn is_outdated_claude_manifest(err: &anyhow::Error) -> bool {
     })
 }
 
-/// True when every registrar an MCP helper's exit line names (`codex: <why>;
-/// claude: <why>`) failed on a config file the user broke, which the client
-/// that owns it cannot read either (RUST-R6: `~/.codex/config.toml is not valid
-/// TOML`, retried and reported on every launch). Wheel 0.41.0's marker-span
-/// rewrite refuses a parseable file it cannot rewrite safely as `does not
-/// parse, or the Headroom block holds entries...`, same class. One real
-/// failure beside it still reports.
-fn mcp_helper_failed_on_user_config(stderr: &str) -> bool {
-    mcp_helper_failed_only_on(
-        stderr,
-        &[
+/// True when every failing registrar refused a config it could not parse or
+/// safely rewrite. One different failure beside it still reports.
+fn mcp_helper_failed_on_user_config(failure: &CommandFailure) -> bool {
+    mcp_helper_failed_only_on(failure, |detail| {
+        [
             " is not valid TOML",
             " is not valid JSON",
             " does not parse, or the Headroom block holds",
-        ],
-    )
-}
-
-/// True when every registrar an MCP helper names failed because the OS refused
-/// its write (`claude: could not write ~/.claude.json: [Errno 1] Operation not
-/// permitted`: an immutable flag, privacy protection or security software;
-/// RUST-Y5). No release of ours grants that, and the agent keeps its old entry.
-fn mcp_helper_refused_by_os(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<CommandFailure>().is_some_and(|failure| {
-        mcp_helper_failed_only_on(
-            &failure.stderr,
-            &[": [Errno 1] ", ": [Errno 13] ", ": [WinError 5] "],
-        )
+        ]
+        .iter()
+        .any(|reason| detail.contains(reason))
     })
 }
 
-/// Whether every `<agent>: <why>` failure on the helper's exit line carries one
-/// of `reasons`.
-fn mcp_helper_failed_only_on(stderr: &str, reasons: &[&str]) -> bool {
-    let Some(line) = stderr.lines().rev().find(|line| !line.trim().is_empty()) else {
+/// True when the OS refused every failing registrar's file write (RUST-Y5).
+fn mcp_helper_refused_by_os(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<CommandFailure>().is_some_and(|failure| {
+        mcp_helper_failed_only_on(failure, |detail| {
+            detail.starts_with("could not write ")
+                && [": [Errno 1] ", ": [Errno 13] ", ": [WinError 5] "]
+                    .iter()
+                    .any(|reason| detail.contains(reason))
+        })
+    })
+}
+
+fn mcp_helper_failed_only_on(failure: &CommandFailure, matches: impl Fn(&str) -> bool) -> bool {
+    if failure.exit_code != Some(1) {
+        return false;
+    }
+    let Some(record) = failure
+        .stdout
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .and_then(|line| line.strip_prefix("headroom-mcp-failures: "))
+    else {
         return false;
     };
-    let failures: usize = ["claude: ", "codex: ", "grok: ", "opencode: "]
-        .iter()
-        .map(|name| {
-            usize::from(line.starts_with(name)) + line.matches(&format!("; {name}")).count()
+    let Ok(failures) = serde_json::from_str::<Vec<(String, String)>>(record) else {
+        return false;
+    };
+    !failures.is_empty()
+        && failures.iter().all(|(agent, detail)| {
+            // The wheel includes both errors when Claude's CLI fails and
+            // its file fallback fails too. Only classify the fallback.
+            let detail = if agent == "claude" && detail.starts_with("CLI: ") {
+                detail
+                    .rsplit_once("; file: ")
+                    .map_or(detail.as_str(), |(_, detail)| detail)
+            } else {
+                detail
+            };
+            matches(detail)
         })
-        .sum();
-    let matched = reasons
-        .iter()
-        .map(|reason| line.matches(reason).count())
-        .sum::<usize>();
-    failures > 0 && failures == matched
 }
 
 /// First Claude Code release with `claude plugin marketplace add`. 2.0.12-2.0.15
@@ -20754,44 +20757,63 @@ print(ctx.params["intercept_tool_results"], snapshot.is_enabled("tool_result_int
         assert!(message.len() < 400, "{message}");
     }
 
+    fn mcp_helper_failure(failures: &[(&str, &str)]) -> CommandFailure {
+        let report = serde_json::to_string(failures).unwrap();
+        CommandFailure {
+            program: "python3".into(),
+            args: vec!["-c".into(), super::CONTEXT7_MCP_HELPER.into()],
+            stdout: format!("claude: failed\ncodex: already\nheadroom-mcp-failures: {report}\n"),
+            stderr: failures
+                .iter()
+                .map(|(agent, detail)| format!("{agent}: {detail}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+            exit_code: Some(1),
+            signal: None,
+        }
+    }
+
     #[test]
     fn mcp_helper_failure_on_user_config_is_told_apart() {
-        use super::mcp_helper_failed_on_user_config as user_config;
+        let user_config = |failures: &[(&str, &str)]| {
+            super::mcp_helper_failed_on_user_config(&mcp_helper_failure(failures))
+        };
         // RUST-R6, the wheel's registrar wording.
-        let toml = "codex: /Users/u/.codex/config.toml is not valid TOML (Cannot overwrite a value (at line 12, column 5))";
-        assert!(user_config(&format!("Traceback noise\n{toml}\n")));
-        let json = "opencode: /Users/u/.config/opencode/opencode.json exists but is not valid JSON (Expecting ',' delimiter: line 3 column 5 (char 40)); fix it by hand";
-        assert!(user_config(&format!("{toml}; {json}")));
+        let toml = "/Users/u/.codex/config.toml is not valid TOML (Cannot overwrite a value (at line 12, column 5))";
+        assert!(user_config(&[("codex", toml)]));
+        let json = "/Users/u/.config/opencode/opencode.json exists but is not valid JSON (Expecting ',' delimiter: line 3 column 5 (char 40)); fix it by hand";
+        assert!(user_config(&[("codex", toml), ("opencode", json)]));
         // RUST-R6 on wheel 0.41.0: a parseable file the span rewrite refuses.
-        let span = "codex: /Users/u/.codex/config.toml does not parse, or the Headroom block holds entries Headroom could not move out safely; refusing to rewrite it.";
-        assert!(user_config(span));
-        assert!(!user_config(&format!("{span}; claude: removal failed")));
-        assert!(!user_config(&format!("{toml}; claude: removal failed")));
-        assert!(!user_config("codex: removal failed"));
-        assert!(!user_config(""));
+        let span = "/Users/u/.codex/config.toml does not parse, or the Headroom block holds entries Headroom could not move out safely; refusing to rewrite it.";
+        assert!(user_config(&[("codex", span)]));
+        assert!(!user_config(&[
+            ("codex", span),
+            ("claude", "removal failed")
+        ]));
+        assert!(!user_config(&[
+            ("codex", toml),
+            ("claude", "removal failed")
+        ]));
+        assert!(!user_config(&[("codex", "removal failed")]));
+        assert!(!user_config(&[]));
     }
 
     #[test]
     fn mcp_helper_refused_by_the_os_is_told_apart() {
-        let failed = |stderr: &str| {
-            anyhow::Error::new(CommandFailure {
-                program: "python3".into(),
-                args: vec!["-c".into(), super::CONTEXT7_MCP_HELPER.into()],
-                stdout: "claude: failed\ncodex: already\n".into(),
-                stderr: stderr.into(),
-                exit_code: Some(1),
-                signal: None,
-            })
-            .context("Adding Context7 to your agents failed: see the log")
+        let refused = |failures: &[(&str, &str)]| {
+            let err = anyhow::Error::new(mcp_helper_failure(failures))
+                .context("Adding Context7 to your agents failed: see the log");
+            super::mcp_helper_refused_by_os(&err)
         };
-        let refused = |stderr: &str| super::mcp_helper_refused_by_os(&failed(stderr));
         // RUST-Y5, the wheel's registrar wording.
-        let eperm = "claude: could not write /Users/u/.claude.json: [Errno 1] Operation not permitted: '/Users/u/..claude.json.a3hg4mlx.tmp'";
-        assert!(refused(&format!("{eperm}\n")));
-        let win = r"codex: could not write C:\Users\u\.codex\config.toml: [WinError 5] Access is denied: 'C:\Users\u\.codex\config.toml.tmp'";
-        assert!(refused(&format!("{eperm}; {win}")));
-        assert!(!refused(&format!("{eperm}; grok: removal failed")));
-        assert!(!refused("claude: removal failed"));
+        let eperm = "could not write /Users/u/.claude.json: [Errno 1] Operation not permitted: '/Users/u/..claude.json.a3hg4mlx.tmp'";
+        assert!(refused(&[("claude", eperm)]));
+        let win = r"could not write C:\Users\u\.codex\config.toml: [WinError 5] Access is denied: 'C:\Users\u\.codex\config.toml.tmp'";
+        assert!(refused(&[("claude", eperm), ("codex", win)]));
+        let cli = format!("CLI: Error: EPERM\n    at add_server; file: {eperm}");
+        assert!(refused(&[("claude", &cli)]));
+        assert!(!refused(&[("claude", &cli), ("grok", "removal failed")]));
+        assert!(!refused(&[("claude", "removal failed")]));
         assert!(!super::mcp_helper_refused_by_os(&anyhow::anyhow!(
             "{eperm}"
         )));
@@ -27765,6 +27787,63 @@ assert OpencodeRegistrar().register_server(own).ok"#,
         assert!(!read(".claude.json").contains("npx"));
         assert!(!read(".codex/config.toml").contains("npx"));
         assert!(read(".config/opencode/opencode.json").contains("npx"));
+    }
+
+    #[test]
+    fn serena_cli_and_file_permission_failure_is_recognized_against_the_installed_wheel() {
+        let python =
+            ManagedRuntime::bootstrap_root(&crate::storage::app_data_dir()).managed_python();
+        if !python.exists() || !installed_wheel_is_pinned(&python) {
+            eprintln!("skipping: no managed runtime on the {HEADROOM_PINNED_VERSION} pin");
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let output = crate::proc::command(&python)
+            .args([
+                "-c",
+                r#"import errno, functools, subprocess, sys
+from headroom import mcp_registry
+from headroom.mcp_registry import claude
+
+mcp_registry.ClaudeRegistrar = functools.partial(claude.ClaudeRegistrar, claude_cli="claude")
+claude.run = lambda *a, **kw: subprocess.CompletedProcess(
+    a[0], 1, stderr="Error: EPERM\n    at add_server"
+)
+
+def refuse(path, data):
+    raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+claude._write_json = refuse
+sys.argv = sys.argv[1:]
+exec(sys.argv[0])
+"#,
+                super::SERENA_MCP_HELPER,
+                "register",
+                "/v/Scripts/python.exe",
+                "",
+            ])
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("PATH", home.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("at add_server; file: could not write"),
+            "{stderr}"
+        );
+        let failure = anyhow::Error::new(CommandFailure {
+            program: python.display().to_string(),
+            args: Vec::new(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: stderr.into_owned(),
+            exit_code: output.status.code(),
+            signal: None,
+        });
+        assert!(super::mcp_helper_refused_by_os(&failure), "{failure:#}");
     }
 
     /// The real Serena helper against the installed wheel's registrars, in a
