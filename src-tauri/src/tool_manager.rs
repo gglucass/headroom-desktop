@@ -2162,7 +2162,27 @@ static SERENA_LIFECYCLE: Mutex<()> = Mutex::new(());
 /// What serena's console script runs; serena-agent has no `python -m` entry.
 /// Agents start it in the project directory. As with MarkItDown's `-c` launch,
 /// remove the cwd before importing: a project's serena.py must never run.
-const SERENA_MAIN: &str = "import sys; import os; _cwd = os.path.realpath(os.getcwd()); sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != _cwd]; from serena.cli import top_level; top_level()";
+///
+/// The `exec` sends pyright to the copy in serena's venv (`install_serena_pyright`),
+/// run by the venv's python.exe with `-P` (no project dir on sys.path). Serena
+/// otherwise starts it through uvx, which runs a pyright-langserver.exe uv
+/// writes on each machine, and Smart App Control blocks that unsigned launcher
+/// (customer report 2026-12-03). No pyright in the venv, or a serena whose
+/// internals moved, keeps uvx. No double quotes: this lands in agent configs.
+const SERENA_MAIN: &str = concat!(
+    "import sys; import os; _cwd = os.path.realpath(os.getcwd()); sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != _cwd]; ",
+    r"exec('try:\n",
+    r" import importlib.util\n",
+    r" from solidlsp.dependency_provider import LanguageServerDependencyProviderUvx as U\n",
+    r" uvx = U._build_uvx_base_command\n",
+    r" if importlib.util.find_spec(\'pyright\'):\n",
+    r"  U._build_uvx_base_command = staticmethod(lambda package, *rest, **kw: [sys.executable, \'-P\', \'-m\', \'pyright.langserver\'] if package == \'pyright\' else uvx(package, *rest, **kw))\n",
+    r"except Exception:\n",
+    r" pass'); ",
+    "from serena.cli import top_level; top_level()",
+);
+/// Serena 2.1.0's own pin (`PYRIGHT_VERSION` in solidlsp's pyright_server.py).
+const SERENA_PYRIGHT_PINNED_VERSION: &str = "1.1.403";
 /// npm downloads the package into the tools dir; slow networks need headroom
 /// over the usual smoke-test budget.
 const CONTEXT7_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
@@ -2696,6 +2716,7 @@ fn fetch_plugin_version(repo: &str) -> Option<String> {
         .ok()?;
     manifest.get("version")?.as_str().map(str::to_string)
 }
+const RTK_GAIN_RETRY: Duration = Duration::from_secs(600);
 const RTK_SHA256_MACOS_AARCH64: &str =
     "1959bd6d89a729ccdee176b7141490bbe750820f032c74f29a752576f2495254";
 const RTK_SHA256_MACOS_X86_64: &str =
@@ -2704,8 +2725,17 @@ const RTK_SHA256_LINUX_AARCH64: &str =
     "6d176358458801879b445f1b420e3a9b47d2f0898b4c590f99ff94518654091c";
 const RTK_SHA256_LINUX_X86_64: &str =
     "a28407dc13038bdc9c2a1f5a047b0c636e0c1d495b15523576e2adb992a06a17";
+/// Upstream's Windows zip: what sign-windows-rtk.yml checks before signing.
 const RTK_SHA256_WINDOWS_X86_64: &str =
     "d105aaaa55822252f04ac28989e9069c1ea61755ca561940d887cb0b89c785fc";
+/// The version and sha256 of the zip Windows installs: upstream's, re-packed
+/// with rtk.exe signed by Garm Tech BV (tag `signed-rtk-<version>`, see
+/// sign-windows-rtk.yml). Smart App Control blocks the unsigned rtk.exe
+/// (customer report 2026-12-03). An rtk bump must re-sign before it ships.
+const RTK_SIGNED_WINDOWS_X86_64: (&str, &str) = (
+    "1.2.0",
+    "2acec95800bc9f1aa5a302ffb0963f61452fca0c7d734bc18928b43dc6983fb4",
+);
 const PYTHON_STANDALONE_RELEASE: &str = "20251014";
 const PYTHON_SHA256_MACOS_AARCH64: &str =
     "84cb7acbf75264982c8bdd818bfa1ff0f1eb76007b48a5f3e01d28633b46afdf";
@@ -2990,6 +3020,9 @@ pub struct ToolManager {
     /// False once this app process has tried to start the backend at least
     /// once. See its use in `start_headroom_background`.
     first_backend_start: Arc<std::sync::atomic::AtomicBool>,
+    /// When `rtk gain` last failed to run, so a blocked rtk is not retried on
+    /// every Home poll (see `rtk_gain_output`).
+    rtk_gain_failed_at: Arc<Mutex<Option<Instant>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -3385,6 +3418,7 @@ impl ToolManager {
             serena_live_stats_cache: Arc::new(Mutex::new(None)),
             plugin_latest_cache: Arc::new(Mutex::new(None)),
             first_backend_start: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            rtk_gain_failed_at: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -5509,8 +5543,20 @@ impl ToolManager {
     }
 
     pub fn rtk_needs_install(&self) -> bool {
+        // The artifact too: signing changed the Windows zip, not the version,
+        // and an unsigned 1.2.0 must still move to the signed one.
+        let installed_sha = self.read_rtk_receipt().and_then(|receipt| {
+            receipt
+                .pointer("/artifact/sha256")?
+                .as_str()
+                .map(str::to_owned)
+        });
+        let pinned_sha = rtk_distribution_artifact()
+            .ok()
+            .and_then(|artifact| artifact.sha256);
         !self.rtk_entrypoint().exists()
             || self.installed_rtk_version().as_deref() != Some(RTK_VERSION)
+            || pinned_sha.is_some_and(|sha| installed_sha.as_deref() != Some(sha))
     }
 
     /// Refresh an *already installed* rtk to the pinned version. Never creates a
@@ -5528,19 +5574,25 @@ impl ToolManager {
         Ok(true)
     }
 
+    /// The Home polls ask every 10 s, and Windows logs each run App Control
+    /// blocks (customer report 2026-12-03: 215 in 42 minutes), so a failed run
+    /// waits `RTK_GAIN_RETRY` before the next. AppState skips a disabled rtk.
     fn rtk_gain_output(&self) -> Option<RtkDailyGainOutput> {
         if !self.rtk_installed() {
+            return None;
+        }
+        let mut failed_at = self.rtk_gain_failed_at.lock();
+        if failed_at.is_some_and(|at| at.elapsed() < RTK_GAIN_RETRY) {
             return None;
         }
         let output = crate::proc::command(self.rtk_entrypoint())
             .args(["gain", "--daily", "--format", "json"])
             .current_dir(&self.runtime.root_dir)
             .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        serde_json::from_slice(&output.stdout).ok()
+            .ok()
+            .filter(|output| output.status.success());
+        *failed_at = output.is_none().then(Instant::now);
+        serde_json::from_slice(&output?.stdout).ok()
     }
 
     pub fn rtk_gain_summary(&self) -> Option<RtkGainSummary> {
@@ -9303,14 +9355,45 @@ impl ToolManager {
     fn write_serena_receipt(&self, enabled: bool) -> Result<()> {
         self.write_tool_receipt(
             "serena",
-            json!({ "version": SERENA_PINNED_VERSION, "enabled": enabled, "python_launch": true, "python_launch_safe_path": true }),
+            json!({ "version": SERENA_PINNED_VERSION, "enabled": enabled, "python_launch": true, "python_launch_safe_path": true, "pyright_launch": self.serena_pyright_installed() }),
+        )
+    }
+
+    /// Windows venv layout: the only platform `install_serena_pyright` runs on.
+    fn serena_pyright_installed(&self) -> bool {
+        self.serena_venv_dir()
+            .join("Lib")
+            .join("site-packages")
+            .join("pyright")
+            .join("langserver.py")
+            .exists()
+    }
+
+    /// Pyright in serena's own venv, which `SERENA_MAIN` runs in place of uvx's
+    /// launcher on Windows. Without it Python symbol tools fall back to uvx.
+    fn install_serena_pyright(&self) -> Result<()> {
+        run_pip_install_with_retries_streaming(
+            &self.serena_python(),
+            &[
+                "-m",
+                "pip",
+                "install",
+                "--timeout",
+                "180",
+                "--retries",
+                "10",
+                &format!("pyright=={SERENA_PYRIGHT_PINNED_VERSION}"),
+            ],
+            &self.runtime.root_dir,
+            |line| log_pip_line("serena pip", line),
         )
     }
 
     /// Windows installs from before `serena_command` still start serena.exe,
     /// which Smart App Control blocks; early python launches also need the cwd
-    /// guard. An enabled one moves over at launch. A failure is retried at the
-    /// next launch.
+    /// guard, and ones from before `pyright_launch` start pyright through uv's
+    /// blocked launcher. An enabled one moves over at launch. A failure
+    /// (pyright's pip install included) is retried at the next launch.
     pub fn ensure_serena_registration(&self) {
         let _lifecycle = SERENA_LIFECYCLE.lock();
         if !self.serena_needs_move(cfg!(target_os = "windows")) {
@@ -9322,6 +9405,10 @@ impl ToolManager {
             if let Some(fields) = receipt.as_object_mut() {
                 fields.insert("python_launch".into(), json!(true));
                 fields.insert("python_launch_safe_path".into(), json!(true));
+                fields.insert(
+                    "pyright_launch".into(),
+                    json!(self.serena_pyright_installed()),
+                );
             }
             self.write_tool_receipt("serena", receipt)
         });
@@ -9347,11 +9434,10 @@ impl ToolManager {
         }
         match self.read_serena_receipt_for_move() {
             Ok(receipt) => {
-                receipt.get("enabled").and_then(Value::as_bool) != Some(false)
-                    && receipt
-                        .get("python_launch_safe_path")
-                        .and_then(Value::as_bool)
-                        != Some(true)
+                let flag = |key: &str| receipt.get(key).and_then(Value::as_bool);
+                flag("enabled") != Some(false)
+                    && (flag("python_launch_safe_path") != Some(true)
+                        || flag("pyright_launch") != Some(true))
             }
             Err(err) => {
                 log::warn!("serena launch migration skipped: {err:#}");
@@ -9412,6 +9498,13 @@ impl ToolManager {
     }
 
     fn register_serena_mcp(&self) -> Result<()> {
+        // Before registering: install, enable and the launch move all pass
+        // here. A failure only leaves pyright on uvx; the move retries it.
+        if cfg!(target_os = "windows") && !self.serena_pyright_installed() {
+            if let Err(err) = self.install_serena_pyright() {
+                log::warn!("installing pyright into serena's venv failed: {err:#}");
+            }
+        }
         set_serena_browser_dashboard();
         let (command, launch) = self.serena_command();
         let command = command.to_string_lossy().into_owned();
@@ -13606,7 +13699,11 @@ fn python_distribution_artifact() -> Result<DownloadArtifact> {
 }
 
 fn rtk_distribution_artifact() -> Result<DownloadArtifact> {
-    let (target, sha256, extension) = match (std::env::consts::OS, std::env::consts::ARCH) {
+    rtk_distribution_artifact_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn rtk_distribution_artifact_for(os: &str, arch: &str) -> Result<DownloadArtifact> {
+    let (target, sha256, extension) = match (os, arch) {
         ("macos", "aarch64") => ("aarch64-apple-darwin", RTK_SHA256_MACOS_AARCH64, "tar.gz"),
         ("macos", "x86_64") => ("x86_64-apple-darwin", RTK_SHA256_MACOS_X86_64, "tar.gz"),
         ("linux", "aarch64") => (
@@ -13619,8 +13716,13 @@ fn rtk_distribution_artifact() -> Result<DownloadArtifact> {
             RTK_SHA256_LINUX_X86_64,
             "tar.gz",
         ),
-        ("windows", "x86_64") => ("x86_64-pc-windows-msvc", RTK_SHA256_WINDOWS_X86_64, "zip"),
+        ("windows", "x86_64") => ("x86_64-pc-windows-msvc", RTK_SIGNED_WINDOWS_X86_64.1, "zip"),
         (os, arch) => bail!("unsupported RTK target: {os}/{arch}"),
+    };
+    let release = if os == "windows" {
+        format!("https://github.com/gglucass/headroom-desktop/releases/download/signed-rtk-{RTK_VERSION}")
+    } else {
+        format!("https://github.com/rtk-ai/rtk/releases/download/v{RTK_VERSION}")
     };
 
     // rtk-oss: since 1.0.0 the plain `rtk` asset also links the BUSL-1.1
@@ -13628,10 +13730,7 @@ fn rtk_distribution_artifact() -> Result<DownloadArtifact> {
     // has the same rewrite and filters; it lacks only `rtk pipeline` and
     // PostToolUse compression, which Headroom never runs.
     Ok(DownloadArtifact {
-        url: format!(
-            "https://github.com/rtk-ai/rtk/releases/download/v{}/rtk-oss-{}.{}",
-            RTK_VERSION, target, extension
-        ),
+        url: format!("{release}/rtk-oss-{target}.{extension}"),
         sha256: Some(sha256),
     })
 }
@@ -21501,11 +21600,40 @@ print(ctx.params["intercept_tool_results"], snapshot.is_enabled("tool_result_int
     fn rtk_distribution_artifact_is_pinned_to_current_release_with_checksum() {
         let artifact = rtk_distribution_artifact().expect("supported RTK target");
 
-        assert!(artifact.url.contains(&format!("/v{RTK_VERSION}/")));
+        assert!(artifact.url.contains(&format!("{RTK_VERSION}/")));
         assert!(
             artifact.sha256.is_some(),
             "RTK artifact checksum should be pinned"
         );
+    }
+
+    #[test]
+    fn windows_installs_the_signed_rtk_of_the_pin() {
+        // An rtk bump moves RTK_VERSION and upstream's shas; Windows needs a
+        // re-sign too (sign-windows-rtk.yml), or Smart App Control blocks it.
+        assert_eq!(
+            super::RTK_SIGNED_WINDOWS_X86_64.0, RTK_VERSION,
+            "push tag signed-rtk-{RTK_VERSION}, then paste its sha256 into RTK_SIGNED_WINDOWS_X86_64"
+        );
+        let win = super::rtk_distribution_artifact_for("windows", "x86_64").unwrap();
+        assert_eq!(
+            win.url,
+            format!("https://github.com/gglucass/headroom-desktop/releases/download/signed-rtk-{RTK_VERSION}/rtk-oss-x86_64-pc-windows-msvc.zip")
+        );
+        assert_ne!(
+            win.sha256,
+            Some(super::RTK_SHA256_WINDOWS_X86_64),
+            "upstream's unsigned zip"
+        );
+        let sha = win.sha256.unwrap();
+        assert!(
+            sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{sha}"
+        );
+        let mac = super::rtk_distribution_artifact_for("macos", "aarch64").unwrap();
+        assert!(mac
+            .url
+            .starts_with("https://github.com/rtk-ai/rtk/releases/download/v"));
     }
 
     #[test]
@@ -21588,10 +21716,25 @@ print(ctx.params["intercept_tool_results"], snapshot.is_enabled("tool_result_int
         let (root, _runtime, manager) = seed_test_runtime("rtk-needs-install-current");
         write_executable(&manager.rtk_entrypoint(), "#!/usr/bin/env bash\nexit 0\n");
         manager
-            .write_tool_receipt("rtk", serde_json::json!({ "version": RTK_VERSION }))
+            .write_tool_receipt("rtk", current_rtk_receipt())
             .expect("rtk receipt");
         assert!(!manager.rtk_needs_install());
+
+        // Same version, other artifact: an unsigned Windows 1.2.0 moves to the
+        // signed zip.
+        manager
+            .write_tool_receipt(
+                "rtk",
+                serde_json::json!({ "version": RTK_VERSION, "artifact": { "sha256": super::RTK_SHA256_WINDOWS_X86_64 } }),
+            )
+            .expect("rtk receipt");
+        assert!(manager.rtk_needs_install());
         let _ = fs::remove_dir_all(root);
+    }
+
+    fn current_rtk_receipt() -> serde_json::Value {
+        let artifact = rtk_distribution_artifact().expect("supported RTK target");
+        serde_json::json!({ "version": RTK_VERSION, "artifact": { "sha256": artifact.sha256 } })
     }
 
     #[test]
@@ -21602,7 +21745,7 @@ print(ctx.params["intercept_tool_results"], snapshot.is_enabled("tool_result_int
             "#!/usr/bin/env bash\nexit 0\n",
         );
         manager
-            .write_tool_receipt("rtk", serde_json::json!({ "version": RTK_VERSION }))
+            .write_tool_receipt("rtk", current_rtk_receipt())
             .expect("rtk receipt");
         let did_work = manager.ensure_rtk_current().expect("ensure_rtk_current");
         assert!(!did_work, "should skip install when already current");
@@ -21782,6 +21925,47 @@ print(ctx.params["intercept_tool_results"], snapshot.is_enabled("tool_result_int
             .expect("rtk receipt");
 
         assert!(manager.rtk_gain_summary().is_none());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)] // the fake rtk is a shell script
+    fn a_failed_rtk_gain_is_not_retried_on_every_poll() {
+        let (root, runtime, manager) = seed_test_runtime("rtk-gain-backoff");
+        let runs = root.join("runs");
+        let fake = |exit: u8| {
+            write_executable(
+                &runtime.bin_dir.join("rtk"),
+                &format!(
+                    "#!/usr/bin/env bash\necho run >> '{}'\necho '{{\"summary\":{{\"total_commands\":1,\"total_saved\":2,\"avg_savings_pct\":3.0}}}}'\nexit {exit}\n",
+                    runs.display()
+                ),
+            )
+        };
+        let run_count = || {
+            fs::read_to_string(&runs)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        manager
+            .write_tool_receipt("rtk", serde_json::json!({ "version": RTK_VERSION }))
+            .expect("rtk receipt");
+
+        // Blocked (any failed run): the next polls do not start rtk again.
+        fake(1);
+        assert!(manager.rtk_gain_summary().is_none());
+        assert!(manager.rtk_gain_summary().is_none());
+        assert_eq!(run_count(), 1);
+
+        // Once the wait is over it runs again, and a success clears the wait.
+        fake(0);
+        *manager.rtk_gain_failed_at.lock() =
+            Some(std::time::Instant::now() - super::RTK_GAIN_RETRY);
+        assert!(manager.rtk_gain_summary().is_some());
+        assert!(manager.rtk_gain_summary().is_some());
+        assert_eq!(run_count(), 3);
 
         let _ = fs::remove_dir_all(root);
     }
@@ -25345,6 +25529,13 @@ Always run the linter first.
         receipt(
             r#"{"version":"2.0.0","enabled":true,"python_launch":true,"python_launch_safe_path":true}"#,
         );
+        assert!(
+            manager.serena_needs_move(true),
+            "pyright still starts through uv's launcher"
+        );
+        receipt(
+            r#"{"version":"2.1.0","enabled":true,"python_launch":true,"python_launch_safe_path":true,"pyright_launch":true}"#,
+        );
         assert!(!manager.serena_needs_move(true));
     }
 
@@ -25392,6 +25583,62 @@ Always run the linter first.
         assert!(manager.serena_installed());
         assert!(!manager.serena_needs_move(true));
         assert!(receipt.is_dir());
+    }
+
+    #[cfg(unix)] // Executes the Windows launch snippet with /usr/bin/python3.
+    #[test]
+    fn serena_python_launch_runs_pyright_from_its_venv() {
+        let root = tempfile::tempdir().unwrap();
+        let installed = root.path().join("site-packages");
+        for package in ["serena", "solidlsp", "pyright"] {
+            fs::create_dir_all(installed.join(package)).unwrap();
+            fs::write(installed.join(package).join("__init__.py"), "").unwrap();
+        }
+        // Serena 2.1.0's signature; the fake returns a recognizable uvx line.
+        fs::write(
+            installed.join("solidlsp/dependency_provider.py"),
+            "class LanguageServerDependencyProviderUvx:\n    @staticmethod\n    def _build_uvx_base_command(package, version, entrypoint, python_version='3.13'):\n        return ['uvx', package]\n",
+        )
+        .unwrap();
+        fs::write(
+            installed.join("serena/cli.py"),
+            "import json, sys\ndef top_level():\n    try:\n        from solidlsp.dependency_provider import LanguageServerDependencyProviderUvx as U\n        out = [U._build_uvx_base_command(p, '1', p) for p in ('pyright', 'ty')]\n    except ImportError:\n        out = None\n    print(json.dumps([sys.executable, out]))\n",
+        )
+        .unwrap();
+        let run = || {
+            let out = crate::proc::command("/usr/bin/python3")
+                .args(["-c", super::SERENA_MAIN, "start-mcp-server"])
+                .current_dir(root.path())
+                .env_remove("PYTHONHOME")
+                .env("PYTHONPATH", &installed)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let (python, commands): (String, serde_json::Value) =
+                serde_json::from_slice(&out.stdout).unwrap();
+            (python, commands)
+        };
+        let (python, commands) = run();
+        assert_eq!(
+            commands,
+            serde_json::json!([[python, "-P", "-m", "pyright.langserver"], ["uvx", "ty"]])
+        );
+        assert!(!super::SERENA_MAIN.contains('"'));
+
+        // No pyright in the venv: uvx as before.
+        fs::remove_dir_all(installed.join("pyright")).unwrap();
+        assert_eq!(
+            run().1,
+            serde_json::json!([["uvx", "pyright"], ["uvx", "ty"]])
+        );
+
+        // A serena without that provider still starts.
+        fs::remove_dir_all(installed.join("solidlsp")).unwrap();
+        assert_eq!(run().1, serde_json::Value::Null);
     }
 
     #[cfg(unix)] // Executes the Windows launch snippet with /usr/bin/python3.

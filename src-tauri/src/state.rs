@@ -2457,7 +2457,12 @@ impl AppState {
                 return stats.clone();
             }
         }
-        let stats = self.tool_manager.rtk_gain_summary();
+        // Disabled means Headroom runs no rtk at all.
+        let stats = if crate::client_adapters::is_rtk_disabled() {
+            None
+        } else {
+            self.tool_manager.rtk_gain_summary()
+        };
         *cache = Some((stats.clone(), Instant::now()));
         stats
     }
@@ -2470,7 +2475,12 @@ impl AppState {
                 return stats.clone();
             }
         }
-        let stats = self.tool_manager.rtk_today_stats();
+        // Disabled means Headroom runs no rtk at all.
+        let stats = if crate::client_adapters::is_rtk_disabled() {
+            None
+        } else {
+            self.tool_manager.rtk_today_stats()
+        };
         *cache = Some((stats.clone(), Instant::now()));
         stats
     }
