@@ -608,6 +608,40 @@ mod tests {
         assert_eq!(kind, Some(FaultKind::Permissions));
     }
 
+    /// A backend log another account owns (RUST-XX: Headroom once run under
+    /// sudo on Kali) fails every start; the start error carries the note that
+    /// keeps it out of Sentry and the fault reaches the banner.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn an_unwritable_backend_log_is_a_write_fault() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("Headroom");
+        let log = base
+            .join("headroom")
+            .join("logs")
+            .join("headroom-proxy.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new().append(true).open(&log).is_ok() {
+            eprintln!("skipped: file modes do not apply to this user");
+            return;
+        }
+        *TEST_ROOT.lock() = Some(base.clone());
+        let _guard = ReadFaultGuard; // resets FAULTS and TEST_ROOT on drop
+        *FAULTS.lock() = Faults::default();
+
+        for _ in 0..SUSTAINED_FAILURES {
+            let err = crate::tool_manager::open_log_for_append(&log).unwrap_err();
+            assert!(err.to_string().contains(NOTE), "{err:#}");
+        }
+        let kind = FAULTS.lock().write.as_ref().map(|fault| fault.kind);
+        assert_eq!(kind, Some(FaultKind::Permissions));
+        assert!(active_issues()[0].starts_with("Headroom can't save"));
+    }
+
     #[test]
     fn issue_text_splits_into_a_lead_and_a_remedy() {
         // The dashboard's splitIssue cuts at the first ". " before a capital.

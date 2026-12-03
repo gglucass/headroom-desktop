@@ -9635,6 +9635,15 @@ pub(crate) fn classify_startup_error(raw: &str) -> Option<String> {
                 .into(),
         );
     }
+    // macOS EBADARCH (RUST-XR): the start path already discarded the runtime
+    // and bootstrap installs one for this Mac's processor.
+    if raw.contains("Bad CPU type in executable") {
+        return Some(
+            "Headroom's runtime was built for a different processor, usually because it \
+             came over from an older Mac. Headroom installs a fresh one for this Mac on its own."
+                .into(),
+        );
+    }
     // One stdlib file gone from the base (RUST-SM: `linecache.py`). The start
     // path already discarded the base and re-downloads it on its own;
     // if the file keeps vanishing, the user's antivirus is the likely cause.
@@ -10393,7 +10402,7 @@ fn leads_own_process_group(pid: u32) -> bool {
 fn backend_command_patterns<'a>(
     managed_python: &'a std::path::Path,
     headroom_entrypoint: &'a std::path::Path,
-) -> [(&'a std::path::Path, &'static str); 3] {
+) -> [(&'a std::path::Path, &'static str); 4] {
     [
         (managed_python, "-m headroom.proxy.server"),
         (headroom_entrypoint, "proxy --port"),
@@ -10403,6 +10412,9 @@ fn backend_command_patterns<'a>(
         // live or orphaned backend's argv actually reads there; neither
         // pattern above matches it.
         (managed_python, "-m headroom.cli proxy"),
+        // Since wheel 0.45.0 (upstream #4842) that re-exec passes `-P`
+        // first; the line above still matches an older wheel's orphan.
+        (managed_python, "-P -m headroom.cli proxy"),
     ]
 }
 
@@ -14093,24 +14105,30 @@ mod tests {
     }
 
     /// The crash guard's sweep: a backend whose parent is not a Headroom
-    /// desktop (the app died, it went to launchd) is reaped.
+    /// desktop (the app died, it went to launchd) is reaped, in the argv of
+    /// the macOS malloc re-exec before and since wheel 0.45.0 (`-P`).
     #[cfg(unix)]
     #[test]
     fn crash_guard_reaps_a_backend_the_dead_app_left_running() {
-        let base = tempfile::tempdir().expect("tempdir");
-        let runtime = crate::tool_manager::ManagedRuntime::bootstrap_root(base.path());
-        let (python, pid_file) = fake_venv_python(&runtime.venv_dir);
-        let mut parent = crate::proc::command("/bin/sh")
-            .args(["-c", "\"$P\" -m headroom.cli proxy --port 6768; true"])
-            .env("P", &python)
-            .spawn()
-            .expect("spawn parent");
-        let backend = wait_for_pid_file(&pid_file);
-        super::reap_orphaned_backend(&runtime);
-        let reaped = pid_exits_within(backend, std::time::Duration::from_secs(5));
-        let _ = parent.kill();
-        let _ = parent.wait();
-        assert!(reaped, "the crash guard left backend {backend} running");
+        for argv in ["-m headroom.cli proxy", "-P -m headroom.cli proxy"] {
+            let base = tempfile::tempdir().expect("tempdir");
+            let runtime = crate::tool_manager::ManagedRuntime::bootstrap_root(base.path());
+            let (python, pid_file) = fake_venv_python(&runtime.venv_dir);
+            let mut parent = crate::proc::command("/bin/sh")
+                .args(["-c", &format!("\"$P\" {argv} --port 6768; true")])
+                .env("P", &python)
+                .spawn()
+                .expect("spawn parent");
+            let backend = wait_for_pid_file(&pid_file);
+            super::reap_orphaned_backend(&runtime);
+            let reaped = pid_exits_within(backend, std::time::Duration::from_secs(5));
+            let _ = parent.kill();
+            let _ = parent.wait();
+            assert!(
+                reaped,
+                "the crash guard left backend {backend} ({argv}) running"
+            );
+        }
     }
 
     /// A helper whose parent is a live process of the same runtime is that
@@ -15607,9 +15625,9 @@ mod tests {
         // reported one, disjoint since #4237 (0.42.0). The feed carries no
         // cache_inferred flag; /stats `prefix_cache.totals` drops inferred
         // writes natively since #4285 (0.42.0), so it is summed raw. Rechecked
-        // for 0.44.0: its only feed write change is Anthropic's. Recheck both
-        // on the bump.
-        assert_eq!(crate::tool_manager::HEADROOM_PINNED_VERSION, "0.44.0");
+        // for 0.45.0: no feed write change (#4814 only re-indents a usage read).
+        // Recheck both on the bump.
+        assert_eq!(crate::tool_manager::HEADROOM_PINNED_VERSION, "0.45.0");
     }
 
     /// The /stats contract, in one place: every primary JSON path this app

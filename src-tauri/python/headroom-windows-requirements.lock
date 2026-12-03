@@ -38,6 +38,7 @@
 # (see the macOS lock).
 # 2026-11-14: opentelemetry 1.45.1 / 0.66b1 -> 1.45.2 / 0.66b2
 # (CVE-2026-126360 in opentelemetry-api).
+# 0.45.0: no pin change (see the macOS lock).
 #
 # Below: `sys_platform == "win32"` conditional deps excluded from this lock's
 # macOS-side resolution. `pip install --no-deps` skips dependency resolution
@@ -169,8 +170,8 @@ loguru==0.7.3 \
     --hash=sha256:31a33c10c8e1e10422bfd431aeb5d351c7cf7fa671e3c4df004162264b28220c
 lxml==6.1.1 \
     --hash=sha256:26e6eda8d38c1fcab1090dd196ee87cbd13788e531937610e2589085de074e77
-lxml-html-clean==0.4.5 \
-    --hash=sha256:c76fcadd1e5bfb9b8bafc2200d51e4e78eb0dad67f56881c21dfb6484c7e7746
+lxml-html-clean==0.4.7 \
+    --hash=sha256:f93785f536c0a3fd595dabf9fc00aea2d1538ca7953227933576a3586f6f77e5
 magika==1.0.3 \
     --hash=sha256:8a817588c177e81efadf2efa3690bfd46000279fd32e5bfc814776b007ee5d89 \
     --hash=sha256:938d8e033953f2ddeb8c35dc423aa289ca116bfa7a71a778f6e77460f9025803

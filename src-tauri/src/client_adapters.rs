@@ -2768,7 +2768,10 @@ fn toml_table_header_path(line: &str) -> Option<Vec<String>> {
     if !line.starts_with('[') {
         return None;
     }
-    let mut table = line.parse::<toml::Table>().ok()?;
+    toml_table_path(line.parse().ok()?)
+}
+
+fn toml_table_path(mut table: toml::Table) -> Option<Vec<String>> {
     let mut path = Vec::new();
     while let Some((key, value)) = table.into_iter().next() {
         path.push(key);
@@ -5655,6 +5658,21 @@ fn retag_one_codex_db(path: &Path, from: &str, to: &str) -> rusqlite::Result<Opt
     if !has_table {
         return Ok(None);
     }
+    // Read first: an UPDATE takes the write lock even when no row matches, and
+    // this runs on every launch and quit against the store a running Codex is
+    // writing, so a no-op pass was "database is locked" past busy_timeout
+    // (RUST-TE, state_5.sqlite). A read never waits on Codex's writer.
+    let has_match = conn
+        .query_row(
+            "SELECT 1 FROM threads WHERE model_provider = ?1 LIMIT 1",
+            [from],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !has_match {
+        return Ok(Some(0));
+    }
     conn.execute(
         "UPDATE threads SET model_provider = ?2 WHERE model_provider = ?1",
         rusqlite::params![from, to],
@@ -5725,6 +5743,9 @@ fn codex_marker_block(block_id: &str, body: &str) -> String {
 /// managed marker blocks, plus any orphan root keys an older (buggy) build may
 /// have left absorbed into a preceding table. Leaves all other content intact.
 fn strip_codex_managed_toml(content: &str) -> String {
+    // A resave while routed can add a BOM before the start marker. Drop it
+    // before stripping so restoring a gateway key cannot move it mid-file.
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     // Codex's TOML writer appends new tables *before* a trailing comment, and
     // our table block's closing marker is the last line of the file -- so
     // Codex-owned tables ([projects.*] trust, [hooks.state], [windows]) end up
@@ -5995,16 +6016,64 @@ fn strip_codex_root_keys(content: &str) -> String {
 /// Marker-wrapped copies are already gone by the time this runs
 /// ([`strip_codex_managed_toml`]), so this only sees unmarked leftovers.
 fn strip_codex_headroom_provider_table(content: &str) -> String {
+    #[derive(Deserialize)]
+    struct Config {
+        model_providers: Option<Providers>,
+    }
+
+    #[derive(Deserialize)]
+    struct Providers {
+        headroom: Option<toml::Spanned<toml::Value>>,
+    }
+
+    match toml::from_str::<Config>(content) {
+        Ok(config) => {
+            let Some(provider) = config
+                .model_providers
+                .and_then(|providers| providers.headroom)
+            else {
+                return content.to_string();
+            };
+            let span = provider.span();
+            let start = content[..span.start].rfind('\n').map_or(0, |at| at + 1);
+            let header = content[start..].lines().next().unwrap_or_default();
+            if !toml_table_header_path(header)
+                .is_some_and(|path| path == ["model_providers", "headroom"])
+            {
+                return content.to_string();
+            }
+            let end = content[span.end..]
+                .find('\n')
+                .map_or(content.len(), |at| span.end + at + 1);
+            let mut out = content.to_string();
+            out.replace_range(start..end, "");
+            return out;
+        }
+        // A valid TOML document can use a shape without a concrete provider
+        // span (e.g. an implicit parent table). Leave it for render validation.
+        Err(_) if content.parse::<toml::Table>().is_ok() => return content.to_string(),
+        // Keep the repair for malformed files with duplicate unmarked tables.
+        Err(_) => {}
+    }
+
     let mut dropping = false;
     content
         .lines()
         .filter(|raw| {
+            // Let the TOML parser distinguish an inline comment from a `#`
+            // inside a quoted key. Array tables also end the previous table.
+            if raw.trim_start().starts_with('[') {
+                if let Ok(table) = raw.parse::<toml::Table>() {
+                    dropping = toml_table_path(table)
+                        .is_some_and(|path| path == ["model_providers", "headroom"]);
+                    return !dropping;
+                }
+            }
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.starts_with('[') && line.ends_with(']') {
-                // A new table header always ends any drop; it starts one only
-                // for our own provider name.
-                dropping = line == "[model_providers.headroom]";
-                return !dropping;
+                // Preserve malformed table-like lines from an existing file.
+                dropping = false;
+                return true;
             }
             !dropping
         })
@@ -6132,24 +6201,31 @@ fn configure_codex_provider_block() -> Result<(Vec<String>, Vec<String>, Vec<Cod
     // `existing` stays the on-disk text, so a recovered config always differs
     // from it and is written even when the render alone would be a no-op.
     let base = recover_zeroed_codex_config(&path, &existing);
+    // Notepad and PowerShell 5.1 save UTF-8 with a BOM, which TOML allows only
+    // at the very start; the render moves the first line down, so a kept BOM
+    // made the result invalid and Codex was never routed (RUST-XY).
+    let base = base.strip_prefix('\u{feff}').unwrap_or(&base);
 
     let preserved: Vec<CodexPreservedKey> = CODEX_ROOT_KEYS
         .iter()
-        .filter_map(|&(key, ours, entry)| {
-            Some((entry, codex_foreign_root_value(&base, key, ours)?))
-        })
+        .filter_map(|&(key, ours, entry)| Some((entry, codex_foreign_root_value(base, key, ours)?)))
         .collect();
-    let updated = render_codex_config(&base);
+    let updated = render_codex_config(base);
     if updated == existing {
         return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     // Never turn a config Codex loads into one it refuses (a duplicate root key
     // or table makes Codex reject the whole file): keep the user's file.
-    if base.parse::<toml::Value>().is_ok() && updated.parse::<toml::Value>().is_err() {
-        return Err(anyhow!(
-            "rendered {} is not valid TOML; refusing to overwrite",
-            path.display()
-        ));
+    // The error names keys and a position, never values: it goes to Sentry.
+    if base.parse::<toml::Value>().is_ok() {
+        if let Err(err) = updated.parse::<toml::Value>() {
+            return Err(anyhow!(
+                "rendered {} is not valid TOML ({}: {}); refusing to overwrite",
+                path.display(),
+                err.to_string().lines().next().unwrap_or_default(),
+                err.message()
+            ));
+        }
     }
 
     let backup = backup_if_exists(&path)?;
@@ -10180,14 +10256,7 @@ fn write_file_if_changed(
     if existing.as_deref() == Some(content) {
         #[cfg(unix)]
         if executable {
-            use std::os::unix::fs::PermissionsExt;
-
-            let mut permissions = std::fs::metadata(file_path)
-                .with_context(|| format!("reading {}", file_path.display()))?
-                .permissions();
-            permissions.set_mode(0o755);
-            std::fs::set_permissions(file_path, permissions)
-                .with_context(|| format!("chmod {}", file_path.display()))?;
+            ensure_executable(file_path)?;
         }
         return Ok((false, None));
     }
@@ -10197,17 +10266,28 @@ fn write_file_if_changed(
 
     #[cfg(unix)]
     if executable {
-        use std::os::unix::fs::PermissionsExt;
-
-        let mut permissions = std::fs::metadata(file_path)
-            .with_context(|| format!("reading {}", file_path.display()))?
-            .permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(file_path, permissions)
-            .with_context(|| format!("chmod {}", file_path.display()))?;
+        ensure_executable(file_path)?;
     }
 
     Ok((true, backup))
+}
+
+#[cfg(unix)]
+fn ensure_executable(file_path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut permissions = std::fs::metadata(file_path)
+        .with_context(|| format!("reading {}", file_path.display()))?
+        .permissions();
+    // A hook another account owns (Headroom once run with sudo) refuses chmod
+    // even when the mode is already right, which failed the whole RTK and
+    // markitdown refresh on every launch (RUST-XZ, RUST-Y1).
+    if permissions.mode() & 0o7777 == 0o755 {
+        return Ok(());
+    }
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(file_path, permissions)
+        .with_context(|| format!("chmod {}", file_path.display()))
 }
 
 fn remove_shell_block(shell_targets: &[PathBuf], block_id: &str) -> Result<()> {
@@ -10509,6 +10589,12 @@ const OSS_PLUGIN_HOOK_COMMAND: &str = "headroom init hook ensure";
 /// or relocated, stranding the plugin with a hook that fails on every Bash
 /// call and a restore string we can no longer match.
 const OSS_PLUGIN_MANAGED_COMMAND: &str = "exit 0";
+/// The plugin's PreToolUse matcher. Claude Code's /ship and /steward refuse to
+/// push while any command hook matches shell tools, whatever it runs, so
+/// `exit 0` alone still blocks them. A matcher no tool has takes the entry out
+/// of that check, and the same exact swap puts it back.
+const OSS_PLUGIN_SHELL_MATCHER: &str = "Bash|PowerShell";
+const OSS_PLUGIN_MANAGED_MATCHER: &str = "TurnedOffByExtraHeadroom";
 static OSS_PLUGIN_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Escape hatch. `HEADROOM_ABSORB_OSS_PLUGIN=0` restores anything we already
@@ -10606,20 +10692,86 @@ fn hook_file_contains_command(path: &Path, command: &str) -> Result<bool> {
     Ok(raw.contains(&serde_json::to_string(command)?))
 }
 
-/// Exact JSON-string replacement preserves the plugin's formatting and becomes
-/// a no-op if upstream changes the command or schema.
-fn replace_oss_plugin_hook_command(path: &Path, from: &str, to: &str) -> Result<bool> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("reading OSS plugin hooks {}", path.display()))?;
-    serde_json::from_str::<Value>(&raw)
-        .with_context(|| format!("parsing OSS plugin hooks {}", path.display()))?;
-    let from = serde_json::to_string(from)?;
-    if !raw.contains(&from) {
-        return Ok(false);
+/// Replace the command and its shell matcher in a single write. Select matcher
+/// values by their role in the hook file and replace their raw JSON spans to
+/// preserve the rest of the formatting.
+fn rewrite_oss_plugin_hooks(path: &Path, absorb: bool) -> Result<(bool, bool)> {
+    use serde_json::value::RawValue;
+
+    #[derive(Deserialize, Default)]
+    struct HookFile<'a> {
+        #[serde(borrow, default)]
+        hooks: HookEvents<'a>,
     }
-    let updated = raw.replace(&from, &serde_json::to_string(to)?);
-    atomic_write(path, updated.as_bytes())?;
-    Ok(true)
+
+    #[derive(Deserialize, Default)]
+    struct HookEvents<'a> {
+        #[serde(rename = "PreToolUse", borrow, default)]
+        pre_tool_use: Vec<ShellHookGroup<'a>>,
+    }
+
+    #[derive(Deserialize)]
+    struct ShellHookGroup<'a> {
+        #[serde(borrow)]
+        matcher: Option<&'a RawValue>,
+        #[serde(default)]
+        hooks: Vec<Value>,
+    }
+
+    let mut raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading OSS plugin hooks {}", path.display()))?;
+    let file: HookFile<'_> = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing OSS plugin hooks {}", path.display()))?;
+    let shell = serde_json::to_string(OSS_PLUGIN_SHELL_MATCHER)?;
+    let inert = serde_json::to_string(OSS_PLUGIN_MANAGED_MATCHER)?;
+    let mut matcher_changes = Vec::new();
+    let mut managed_matcher = false;
+    for group in file.hooks.pre_tool_use {
+        let Some(matcher) = group.matcher.map(RawValue::get) else {
+            continue;
+        };
+        let belongs_to_headroom = !group.hooks.is_empty()
+            && group.hooks.iter().all(|hook| {
+                hook["type"] == "command"
+                    && matches!(
+                        hook["command"].as_str(),
+                        Some(OSS_PLUGIN_HOOK_COMMAND | OSS_PLUGIN_MANAGED_COMMAND)
+                    )
+            });
+        let disable_matcher = absorb && belongs_to_headroom;
+        let replacement = match (matcher, disable_matcher) {
+            (value, true) if value == shell => &inert,
+            (value, false) if value == inert => &shell,
+            _ => {
+                managed_matcher |= matcher == inert;
+                continue;
+            }
+        };
+        managed_matcher |= disable_matcher;
+        let start = matcher.as_ptr() as usize - raw.as_ptr() as usize;
+        matcher_changes.push((start, matcher.len(), replacement));
+    }
+    matcher_changes.sort_unstable_by_key(|&(start, ..)| start);
+    let mut changed = !matcher_changes.is_empty();
+    for (start, len, replacement) in matcher_changes.into_iter().rev() {
+        raw.replace_range(start..start + len, replacement);
+    }
+
+    let bare = serde_json::to_string(OSS_PLUGIN_HOOK_COMMAND)?;
+    let managed = serde_json::to_string(OSS_PLUGIN_MANAGED_COMMAND)?;
+    let (from, to) = if absorb {
+        (&bare, &managed)
+    } else {
+        (&managed, &bare)
+    };
+    if raw.contains(from) {
+        raw = raw.replace(from, to);
+        changed = true;
+    }
+    if changed {
+        atomic_write(path, raw.as_bytes())?;
+    }
+    Ok((changed, managed_matcher || raw.contains(&managed)))
 }
 
 /// True when a real open-source `headroom` CLI exists for the plugin hook to
@@ -10689,7 +10841,6 @@ fn absorb_oss_plugin_with_cli_on_path(cli_on_path: bool) -> bool {
 /// Neutralize or restore the exact OSS hook command. The receipt retains cache
 /// paths after plugin removal, so uninstall can still restore inactive caches.
 fn reconcile_oss_plugin_hooks(current_hooks: &[PathBuf], absorb: bool) -> (bool, Vec<String>) {
-    let managed = OSS_PLUGIN_MANAGED_COMMAND;
     let mut hooks = match load_oss_plugin_hook_receipt() {
         Ok(hooks) => hooks,
         Err(err) => {
@@ -10733,24 +10884,18 @@ fn reconcile_oss_plugin_hooks(current_hooks: &[PathBuf], absorb: bool) -> (bool,
                 continue;
             }
         }
-        let result = if absorb {
-            replace_oss_plugin_hook_command(&path, OSS_PLUGIN_HOOK_COMMAND, managed)
-        } else {
-            replace_oss_plugin_hook_command(&path, managed, OSS_PLUGIN_HOOK_COMMAND)
-        };
-        match result {
-            Ok(true) => changed.push(path.display().to_string()),
-            Ok(false) => {}
-            Err(err) => log::warn!("oss plugin hook: {err:#}"),
-        }
-        match hook_file_contains_command(&path, managed) {
-            Ok(true) => still_managed.push(path),
-            Ok(false) => {}
-            Err(err) => {
-                log::warn!("oss plugin hook: {err:#}");
-                if !absorb {
+        match rewrite_oss_plugin_hooks(&path, absorb) {
+            Ok((rewritten, managed)) => {
+                if rewritten {
+                    changed.push(path.display().to_string());
+                }
+                if managed {
                     still_managed.push(path);
                 }
+            }
+            Err(err) => {
+                log::warn!("oss plugin hook: {err:#}");
+                still_managed.push(path);
             }
         }
     }
@@ -14037,6 +14182,63 @@ print(settings({"cwd": sys.argv[2]}) is None)
         assert_eq!(changed, (false, None));
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_if_changed_normalizes_an_unchanged_hook_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("create root");
+        let path = root.path().join("headroom-markitdown-read.sh");
+        let body = "#!/bin/sh\necho headroom\n";
+        fs::write(&path, body).expect("write hook file");
+        // The sticky bit can be set without set-ID privileges.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o1755)).expect("chmod");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o1755
+        );
+
+        assert_eq!(
+            write_file_if_changed(&path, body, true).unwrap(),
+            (false, None)
+        );
+
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+    }
+
+    /// RUST-XZ/Y1: an unchanged hook another account owns refused the no-op
+    /// chmod. An immutable file refuses chmod the same way (EPERM).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn write_file_if_changed_leaves_an_executable_hook_it_cannot_chmod_alone() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = unique_temp_dir("headroom-write-file-immutable");
+        fs::create_dir_all(&root).expect("create root");
+        let path = root.join("headroom-markitdown-read.sh");
+        let body = "#!/bin/sh\necho headroom\n";
+        fs::write(&path, body).expect("write hook file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            unsafe { libc::chflags(c_path.as_ptr(), libc::UF_IMMUTABLE) },
+            0
+        );
+
+        let result = write_file_if_changed(&path, body, true);
+
+        unsafe { libc::chflags(c_path.as_ptr(), 0) };
+        let _ = fs::remove_dir_all(root);
+        assert_eq!(
+            result.expect("unchanged hook needs no chmod"),
+            (false, None)
+        );
     }
 
     #[test]
@@ -19482,6 +19684,108 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDe
     }
 
     #[test]
+    #[serial_test::serial]
+    fn codex_config_saved_with_a_bom_is_routed_and_keeps_the_users_provider() {
+        // RUST-XY: a Windows config.toml saved as UTF-8 with a BOM parsed, but
+        // the render moved the BOM below the root block and was refused.
+        let home = TestHome::new();
+        fs::write(home.path().join(".zshrc"), "# user zshrc\n").unwrap();
+        let codex_dir = home.path().join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let config = codex_dir.join("config.toml");
+        fs::write(
+            &config,
+            "\u{feff}model_provider = \"gw\"\r\n[projects.'C:\\x']\r\ntrust_level = \"trusted\"\r\n",
+        )
+        .unwrap();
+
+        let (changed, _, preserved) = super::configure_codex_provider_block().unwrap();
+        assert_eq!(changed.len(), 1);
+        assert!(
+            preserved.iter().any(|(_, value)| value == "gw"),
+            "{preserved:?}"
+        );
+        let toml = fs::read_to_string(&config).unwrap();
+        let parsed: toml::Value = toml.parse().expect("rendered config parses");
+        assert_eq!(parsed["model_provider"].as_str(), Some("openai"));
+        assert!(super::codex_provider_block_matches().unwrap());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn disabling_codex_after_a_bom_resave_restores_a_readable_config() {
+        let home = TestHome::new();
+        fs::write(home.path().join(".zshrc"), "# user zshrc\n").unwrap();
+        let config = home.path().join(".codex/config.toml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            &config,
+            "model_provider = 'gateway'\n[model_providers.gateway]\nbase_url = 'https://gw.example/v1'\n",
+        )
+        .unwrap();
+        super::apply_client_setup("codex").unwrap();
+        let routed = fs::read_to_string(&config).unwrap();
+        fs::write(&config, format!("\u{feff}{routed}")).unwrap();
+
+        super::disable_client_setup("codex").unwrap();
+
+        let restored = fs::read_to_string(&config).unwrap();
+        let parsed: toml::Value = restored.parse().expect("disabled config parses");
+        assert_eq!(parsed["model_provider"].as_str(), Some("gateway"));
+        assert!(parsed["model_providers"].get("headroom").is_none());
+    }
+
+    #[test]
+    fn render_codex_config_drops_a_quoted_headroom_provider_header() {
+        for header in [
+            "[model_providers.\"headroom\"]",
+            "[ model_providers.headroom ]",
+        ] {
+            let rendered = render_codex_config(&format!("{header}\nname = \"h\"\n"));
+            rendered
+                .parse::<toml::Value>()
+                .unwrap_or_else(|e| panic!("{header}: {e}\n{rendered}"));
+        }
+    }
+
+    #[test]
+    fn render_codex_config_preserves_a_provider_with_hash_in_its_name() {
+        let rendered = render_codex_config(
+            "[model_providers.\"headroom\"] # obsolete\nname = 'old'\n\n\
+             [model_providers.\"gateway#team\"] # keep this provider\nname = 'Team gateway'\n",
+        );
+        let parsed: toml::Value = rendered.parse().unwrap();
+        assert_eq!(
+            parsed["model_providers"]["headroom"]["name"].as_str(),
+            Some("Headroom persistent proxy")
+        );
+        assert_eq!(
+            parsed["model_providers"]["gateway#team"]["name"].as_str(),
+            Some("Team gateway")
+        );
+    }
+
+    #[test]
+    fn render_codex_config_preserves_table_headers_inside_multiline_values() {
+        let instructions = "[model_providers.\"headroom\"]\nKeep this instruction.\n\
+                            [projects.example]\nKeep this other instruction.\n";
+        let config = format!(
+            "developer_instructions = \"\"\"\n{instructions}\"\"\"\n\
+             [model_providers.headroom]\nname = 'old'\n"
+        );
+        let rendered = render_codex_config(&config);
+        let parsed: toml::Value = rendered.parse().unwrap();
+        assert_eq!(
+            parsed["developer_instructions"].as_str(),
+            Some(instructions)
+        );
+        assert_eq!(
+            parsed["model_providers"]["headroom"]["name"].as_str(),
+            Some("Headroom persistent proxy")
+        );
+    }
+
+    #[test]
     fn render_codex_config_drops_an_unmarked_headroom_provider_table() {
         // Regression for Sentry RUST-6K: an OSS `pip install headroom` (or a
         // hand-added table from before marker blocks) leaves an UNMARKED
@@ -22892,6 +23196,22 @@ sys.exit(3)
     }
 
     #[test]
+    fn retag_one_codex_db_with_nothing_to_move_never_waits_on_codex() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("state_5.sqlite");
+        seed_codex_threads_db(&db, &[("a", "openai"), ("b", "anthropic")]);
+        // A running Codex mid-write holds the store's write lock (RUST-TE).
+        let codex = Connection::open(&db).unwrap();
+        codex.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(
+            retag_one_codex_db(&db, "headroom", "openai").unwrap(),
+            Some(0)
+        );
+        codex.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(provider_count(&db, "openai"), 1);
+    }
+
+    #[test]
     fn retag_one_codex_db_noop_without_threads_table() {
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("state_5.sqlite");
@@ -23914,6 +24234,68 @@ sys.exit(3)
             2
         );
         assert!(!raw.contains(super::OSS_PLUGIN_HOOK_COMMAND));
+        // /ship refuses to push while any command hook matches shell tools.
+        let value: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            value["hooks"]["PreToolUse"][0]["matcher"],
+            super::OSS_PLUGIN_MANAGED_MATCHER
+        );
+    }
+
+    /// Builds before the matcher swap left `exit 0` on `Bash|PowerShell`,
+    /// which still blocks /ship. The next pass must reach those files too.
+    #[test]
+    fn an_already_neutralized_hook_also_loses_its_shell_matcher() {
+        let home = TestHome::new();
+        let hooks = seed_oss_plugin(home.path(), "headroom@headroom-marketplace");
+        let managed = serde_json::to_string(super::OSS_PLUGIN_MANAGED_COMMAND).unwrap();
+        let bare = serde_json::to_string(super::OSS_PLUGIN_HOOK_COMMAND).unwrap();
+        let old_build = fs::read_to_string(&hooks).unwrap().replace(&bare, &managed);
+        fs::write(&hooks, old_build).unwrap();
+
+        assert!(super::absorb_oss_plugin_with_cli_on_path(false));
+
+        let raw = fs::read_to_string(&hooks).unwrap();
+        assert!(!raw.contains(super::OSS_PLUGIN_SHELL_MATCHER));
+        assert!(raw.contains(super::OSS_PLUGIN_MANAGED_MATCHER));
+    }
+
+    #[test]
+    fn oss_hook_absorption_preserves_unrelated_shell_hooks() {
+        let home = TestHome::new();
+        let hooks = seed_oss_plugin(home.path(), "headroom@headroom-marketplace");
+        let original: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+        let mut original = original;
+        let unrelated = json!({
+            "matcher": super::OSS_PLUGIN_SHELL_MATCHER,
+            "hooks": [{ "type": "command", "command": "check-before-tool" }]
+        });
+        let pre_tool = original["hooks"]["PreToolUse"].as_array_mut().unwrap();
+        pre_tool.push(unrelated.clone());
+        let mut mixed = unrelated.clone();
+        mixed["hooks"].as_array_mut().unwrap().push(json!({
+            "type": "command", "command": super::OSS_PLUGIN_HOOK_COMMAND
+        }));
+        pre_tool.push(mixed);
+        original["description"] = json!(super::OSS_PLUGIN_SHELL_MATCHER);
+        fs::write(&hooks, original.to_string()).unwrap();
+
+        assert!(super::absorb_oss_plugin_with_cli_on_path(false));
+        let managed: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+        assert_eq!(managed["description"], original["description"]);
+        assert_eq!(managed["hooks"]["PreToolUse"][1], unrelated);
+        assert_eq!(
+            managed["hooks"]["PreToolUse"][2]["matcher"],
+            unrelated["matcher"]
+        );
+        assert_eq!(
+            managed["hooks"]["PreToolUse"][2]["hooks"][1]["command"],
+            super::OSS_PLUGIN_MANAGED_COMMAND
+        );
+
+        assert!(!super::absorb_oss_plugin_with_cli_on_path(true));
+        let restored: Value = serde_json::from_slice(&fs::read(&hooks).unwrap()).unwrap();
+        assert_eq!(restored, original);
     }
 
     #[test]
@@ -24165,6 +24547,13 @@ sys.exit(3)
             2,
             "the opt-out must hand the hook back, not just stop touching it"
         );
+        let value: Value = serde_json::from_str(&fs::read_to_string(&hooks).unwrap()).unwrap();
+        assert_eq!(
+            value["hooks"]["PreToolUse"][0]["matcher"],
+            super::OSS_PLUGIN_SHELL_MATCHER,
+            "the opt-out must put the shell matcher back too"
+        );
+        assert!(!super::oss_plugin_hook_receipt_path().exists());
     }
 
     #[test]

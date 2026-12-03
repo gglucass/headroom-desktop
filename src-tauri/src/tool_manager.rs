@@ -35,7 +35,7 @@ use crate::models::{ManagedTool, RtkTodayStats, ToolStatus};
 /// per-platform axis still matters, which `headroom_wheel_artifact` handles —
 /// when bumping this pin, re-pick every platform's wheel URL/sha256 from
 /// https://pypi.org/pypi/headroom-ai/<version>/json.
-pub(crate) const HEADROOM_PINNED_VERSION: &str = "0.44.0";
+pub(crate) const HEADROOM_PINNED_VERSION: &str = "0.45.0";
 
 // Release CI embeds the SHA of a prebuilt runtime after signing every PE in
 // it. A Windows release without that build input fails at compile time.
@@ -674,9 +674,11 @@ if _hd_os.environ.get("HEADROOM_SDK") == "headroom-desktop-proxy":
         from headroom.proxy import turn_hooks as _hd_turn_hooks
 
         _hd_old_cap = 100 * 1024 * 1024
-        _hd_codex_cap = 256 * 1024 * 1024
+        # 256 MiB refused a 258 MiB Codex history (RUST-WR, 0.9.68); the hook
+        # prunes old tool images toward 24 MiB, so admit twice that.
+        _hd_codex_cap = 512 * 1024 * 1024
         if (_hd_os.environ.get("HEADROOM_CODEX_IMAGE_HISTORY", "1") != "0"
-            and _hd_metadata.version("headroom-ai") == "0.44.0"
+            and _hd_metadata.version("headroom-ai") == "0.45.0"
             and _hd_body_helpers.MAX_REQUEST_BODY_SIZE == _hd_old_cap
             and _hd_body_helpers.MAX_DECOMPRESSED_BODY_SIZE == _hd_old_cap):
             _hd_original_body_limit_call = _hd_body_limit.RequestBodyLimitMiddleware.__call__
@@ -786,8 +788,9 @@ if _hd_os.environ.get("HEADROOM_SDK") == "headroom-desktop-proxy":
 
             _hd_body_limit.RequestBodyLimitMiddleware.__call__ = _hd_codex_body_limit_call
             _hd_body_helpers.MAX_REQUEST_BODY_SIZE = _hd_codex_cap
-            # zstd shrinks base64 images only to ~75%, so a 256 MiB wire body
-            # decodes to ~340 MiB; a 256 MiB decoded cap 400'd it (RUST-VZ).
+            # zstd shrinks base64 images only to ~75%, so a wire body decodes
+            # to ~1.33x its size; a decoded cap equal to the wire cap 400'd one
+            # (RUST-VZ).
             _hd_body_helpers.MAX_DECOMPRESSED_BODY_SIZE = 2 * _hd_codex_cap
             _hd_turn_hooks.register_turn_hook(_hd_CodexImageHistoryHook())
             _hd_bound.add("codex_compaction_body")
@@ -839,13 +842,13 @@ if _hd_os.environ.get("HEADROOM_SDK") == "headroom-desktop-proxy":
 
     # Codex savings on Claude Code's rule (upstream PR, branch
     # fix/responses-savings-per-request). Anthropic books each request's own
-    # removals, re-sent cached history included; 0.44.0 books a /v1/responses
+    # removals, re-sent cached history included; 0.45.0 books a /v1/responses
     # request net of what its conversation's earlier turns removed, so Codex
     # read several times lower for the same work. A ledger that declines
     # ("this path does not distinguish") sends the funnel to its per-request
     # fallback, the figure every other path books. The upstream fix deletes
     # the ledger, so this stands down on the wheel that ships it. Exact-pin
-    # 0.44.0. Kill switch: HEADROOM_RESPONSES_SAVINGS_PER_REQUEST=0.
+    # 0.45.0. Kill switch: HEADROOM_RESPONSES_SAVINGS_PER_REQUEST=0.
     try:
         if _hd_os.environ.get(
             "HEADROOM_RESPONSES_SAVINGS_PER_REQUEST", "1"
@@ -854,7 +857,7 @@ if _hd_os.environ.get("HEADROOM_SDK") == "headroom-desktop-proxy":
 
             import headroom.proxy.conversation_savings as _hd_rs_cs
 
-            if _hd_rs_meta.version("headroom-ai") == "0.44.0" and hasattr(
+            if _hd_rs_meta.version("headroom-ai") == "0.45.0" and hasattr(
                 _hd_rs_cs, "ConversationSavings"
             ):
                 _hd_rs_cs.ConversationSavings.novel = (
@@ -872,7 +875,7 @@ if _hd_os.environ.get("HEADROOM_SDK") == "headroom-desktop-proxy":
     # four-argument signature raised TypeError on every Anthropic request.
     try:
         from importlib import metadata as _hd_ci_meta
-        if (_hd_ci_meta.version("headroom-ai") == "0.44.0" and
+        if (_hd_ci_meta.version("headroom-ai") == "0.45.0" and
             _hd_os.environ.get("HEADROOM_CACHE_INTEGRITY", "1").strip().lower()
                 not in ("0", "false", "no", "off")):
             import contextvars as _hd_ci_cv
@@ -1347,13 +1350,13 @@ if _hd_os.environ.get("HEADROOM_SDK") == "headroom-desktop-proxy":
 # insert inside the message (valid whether the body is JSON or an SSE error event),
 # guarded so it never touches a StreamingResponse, a non-400, or an already-hinted
 # body. Fail-open: any error returns the original response untouched.
-# Exact-pin gated to wheel 0.44.0. Kill switch: HEADROOM_TOOL_REF_HINT=0.
+# Exact-pin gated to wheel 0.45.0. Kill switch: HEADROOM_TOOL_REF_HINT=0.
 _hd_hint_flag = _hd_os.environ.get("HEADROOM_TOOL_REF_HINT", "1")
 if _hd_hint_flag.strip().lower() not in ("", "0", "false", "no", "off"):
     try:
         import importlib.metadata as _hd_hint_meta
 
-        if _hd_hint_meta.version("headroom-ai") == "0.44.0":
+        if _hd_hint_meta.version("headroom-ai") == "0.45.0":
             from headroom.proxy.handlers import streaming as _hd_hint_mod
 
             _hd_hint_sig = b"not found in available tools"
@@ -1406,7 +1409,7 @@ if _hd_hint_flag.strip().lower() not in ("", "0", "false", "no", "off"):
 # sending response headers, but the raw exception reaches the outer 502 catch
 # instead. Only translate EPERM during a Codex Responses connection; other TLS
 # errors (notably certificate verification) retain their original diagnosis.
-# Exact-pin gated to 0.44.0. Kill switch: HEADROOM_CODEX_TLS_RETRY=0.
+# Exact-pin gated to 0.45.0. Kill switch: HEADROOM_CODEX_TLS_RETRY=0.
 _hd_tls_flag = _hd_os.environ.get("HEADROOM_CODEX_TLS_RETRY", "1")
 if _hd_tls_flag.strip().lower() not in ("", "0", "false", "no", "off"):
     try:
@@ -1415,7 +1418,7 @@ if _hd_tls_flag.strip().lower() not in ("", "0", "false", "no", "off"):
         import ssl as _hd_tls_ssl
         import httpx as _hd_tls_httpx
 
-        if _hd_tls_meta.version("headroom-ai") == "0.44.0":
+        if _hd_tls_meta.version("headroom-ai") == "0.45.0":
             _hd_tls_orig_send = _hd_tls_httpx.AsyncClient.send
 
             async def _hd_tls_send(self, request, *args, **kwargs):
@@ -1474,13 +1477,13 @@ if _hd_mw_size.isdigit() and int(_hd_mw_size) > 0:
 # forwards on the guard's name verdict, the 0.38.0 behaviour; direct routes stay
 # pinned and internal answers are still refused. No self-neutralization: the
 # wheel has no blanket allow to detect, so re-check on each bump whether it grew
-# one. Exact-pin gated to wheel 0.44.0.
+# one. Exact-pin gated to wheel 0.45.0.
 _hd_pgu_flag = _hd_os.environ.get("HEADROOM_ALLOW_PROXIED_GUARDED_UPSTREAMS", "")
 if _hd_pgu_flag.strip().lower() in ("1", "true", "yes", "on"):
     try:
         import importlib.metadata as _hd_pgu_meta
 
-        if _hd_pgu_meta.version("headroom-ai") == "0.44.0":
+        if _hd_pgu_meta.version("headroom-ai") == "0.45.0":
             from headroom.proxy import upstream_pinning as _hd_pgu_mod
 
             _hd_pgu_cls = _hd_pgu_mod.GuardedUpstreamRefusingTransport
@@ -1522,7 +1525,7 @@ if _hd_pgu_flag.strip().lower() in ("1", "true", "yes", "on"):
 # so a backend restarted sooner lost its warm-up replies (the train guest sat at
 # 10 after 35 of them, 2026-10-17): each warm-up reply is written until the
 # baseline reaches the target. Not a wheel bug, so it never self-neutralizes.
-# Exact-pin gated to wheel 0.44.0. Kill switch: HEADROOM_OUTPUT_WARMUP=0.
+# Exact-pin gated to wheel 0.45.0. Kill switch: HEADROOM_OUTPUT_WARMUP=0.
 _hd_ow_flag = _hd_os.environ.get("HEADROOM_OUTPUT_WARMUP", "200").strip().lower()
 if _hd_os.environ.get(
     "HEADROOM_SDK"
@@ -1530,7 +1533,7 @@ if _hd_os.environ.get(
     try:
         import importlib.metadata as _hd_ow_meta
 
-        if _hd_ow_meta.version("headroom-ai") == "0.44.0":
+        if _hd_ow_meta.version("headroom-ai") == "0.45.0":
             import contextvars as _hd_ow_cv
 
             from headroom.proxy import output_savings as _hd_ow_os
@@ -1627,14 +1630,14 @@ if _hd_os.environ.get(
 # block, and the prompt asks for a prior heading to be reused as written.
 # ClaudeCodeWriter ignores context_file, so only the analysis input changes.
 # The wheel merges worktrees itself (#3854), so merged projects are covered.
-# Exact-pin gated to wheel 0.44.0; self-neutralizes once the plugin or the
+# Exact-pin gated to wheel 0.45.0; self-neutralizes once the plugin or the
 # analyzer names CLAUDE.local.md. Kill switch: HEADROOM_LEARN_PRIOR_LOCAL=0.
 _hd_lpl_flag = _hd_os.environ.get("HEADROOM_LEARN_PRIOR_LOCAL", "1")
 if _hd_lpl_flag.strip().lower() not in ("", "0", "false", "no", "off"):
     try:
         import importlib.metadata as _hd_lpl_meta
 
-        if _hd_lpl_meta.version("headroom-ai") == "0.44.0":
+        if _hd_lpl_meta.version("headroom-ai") == "0.45.0":
             import inspect as _hd_lpl_inspect
             from pathlib import Path as _hd_lpl_Path
 
@@ -2177,11 +2180,19 @@ const CODEBASE_MEMORY_SHA256_WINDOWS_X86_64: &str =
 /// Serena's CLI cold-imports its full LSP stack; first run on a slow disk can
 /// take tens of seconds.
 const SERENA_SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(60);
-/// `keep_markers`, which every MCP helper below calls before it removes or
-/// replaces an entry the ledger says Headroom installed (see its docstring).
-macro_rules! mcp_helper_keep_markers {
+/// Shared Python functions for the managed add-on registrars.
+macro_rules! mcp_helper_prelude {
     () => {
-        r##"import sys
+        r##"import json
+import sys
+
+
+def exit_on_failures(failures):
+    if failures:
+        # Preserve the individual results even when a CLI error spans several
+        # lines or a user-controlled path contains the display separator.
+        print("headroom-mcp-failures: " + json.dumps(failures))
+        sys.exit("; ".join(f"{name}: {detail}" for name, detail in failures))
 
 
 def keep_markers(registrar, name):
@@ -2265,10 +2276,8 @@ def keep_markers(registrar, name):
 /// ever overwritten or removed — a user-managed serena entry is left alone.
 /// argv: `register <command> <uvx or ""> [<launch args>...]` | `unregister`.
 const SERENA_MCP_HELPER: &str = concat!(
-    mcp_helper_keep_markers!(),
+    mcp_helper_prelude!(),
     r#"
-import sys
-
 from headroom.mcp_registry import (
     ClaudeRegistrar,
     CodexRegistrar,
@@ -2316,7 +2325,7 @@ for registrar, context in ((ClaudeRegistrar(), "claude-code"), (CodexRegistrar()
         if result.status == RegisterStatus.REGISTERED:
             record_install(registrar.name, spec)
         elif result.status == RegisterStatus.FAILED:
-            failures.append(f"{registrar.name}: {result.detail}")
+            failures.append((registrar.name, result.detail))
         print(f"{registrar.name}: {result.status.value}")
     else:
         current = registrar.get_server("serena")
@@ -2331,9 +2340,8 @@ for registrar, context in ((ClaudeRegistrar(), "claude-code"), (CodexRegistrar()
             clear_install(registrar.name, "serena")
             print(f"{registrar.name}: removed")
         else:
-            failures.append(f"{registrar.name}: removal failed")
-if failures:
-    sys.exit("; ".join(failures))
+            failures.append((registrar.name, "removal failed"))
+exit_on_failures(failures)
 "#
 );
 /// Same ledger-guarded register/unregister flow as `SERENA_MCP_HELPER`, for
@@ -2345,11 +2353,10 @@ if failures:
 /// this process teaches them the URL form each agent's config uses.
 /// argv: `register <url> [<script>]` | `unregister`.
 const CONTEXT7_MCP_HELPER: &str = concat!(
-    mcp_helper_keep_markers!(),
+    mcp_helper_prelude!(),
     r#"
 import dataclasses
 import re
-import sys
 
 from headroom.mcp_registry import (
     ClaudeRegistrar,
@@ -2497,7 +2504,7 @@ for registrar in (ClaudeRegistrar(), CodexRegistrar(), GrokRegistrar(), Opencode
         if result.status == RegisterStatus.REGISTERED:
             record_install(registrar.name, spec)
         elif result.status == RegisterStatus.FAILED:
-            failures.append(f"{registrar.name}: {result.detail}")
+            failures.append((registrar.name, result.detail))
         print(f"{registrar.name}: {result.status.value}")
     else:
         current = registrar.get_server("context7")
@@ -2512,9 +2519,8 @@ for registrar in (ClaudeRegistrar(), CodexRegistrar(), GrokRegistrar(), Opencode
             clear_install(registrar.name, "context7")
             print(f"{registrar.name}: removed")
         else:
-            failures.append(f"{registrar.name}: removal failed")
-if failures:
-    sys.exit("; ".join(failures))
+            failures.append((registrar.name, "removal failed"))
+exit_on_failures(failures)
 "#
 );
 /// Same ledger-guarded register/unregister flow as `SERENA_MCP_HELPER`, for
@@ -2522,10 +2528,8 @@ if failures:
 /// into Headroom's managed tools dir so uninstalling removes them too.
 /// argv: `register <binary> <cache-dir>` | `unregister`.
 const CODEBASE_MEMORY_MCP_HELPER: &str = concat!(
-    mcp_helper_keep_markers!(),
+    mcp_helper_prelude!(),
     r#"
-import sys
-
 from headroom.mcp_registry import (
     ClaudeRegistrar,
     CodexRegistrar,
@@ -2561,7 +2565,7 @@ for registrar in (ClaudeRegistrar(), CodexRegistrar(), GrokRegistrar(), Opencode
         if result.status == RegisterStatus.REGISTERED:
             record_install(registrar.name, spec)
         elif result.status == RegisterStatus.FAILED:
-            failures.append(f"{registrar.name}: {result.detail}")
+            failures.append((registrar.name, result.detail))
         print(f"{registrar.name}: {result.status.value}")
     else:
         current = registrar.get_server("codebase-memory")
@@ -2576,9 +2580,8 @@ for registrar in (ClaudeRegistrar(), CodexRegistrar(), GrokRegistrar(), Opencode
             clear_install(registrar.name, "codebase-memory")
             print(f"{registrar.name}: removed")
         else:
-            failures.append(f"{registrar.name}: removal failed")
-if failures:
-    sys.exit("; ".join(failures))
+            failures.append((registrar.name, "removal failed"))
+exit_on_failures(failures)
 "#
 );
 /// A marketplace plugin addon installed through the host CLIs' own
@@ -2909,6 +2912,18 @@ impl ManagedRuntime {
     /// the full dependency install.
     pub fn discard_base_interpreter(&self) -> std::io::Result<()> {
         crate::client_adapters::remove_dir_all_retry(&self.python_dir)
+    }
+
+    /// Drop a runtime built for another CPU (RUST-XR): the base AND the venv's
+    /// site-packages, whose native wheels share the base's CPU and which pip's
+    /// `--upgrade` keeps as "already satisfied". READY stays, so the start's
+    /// caller routes to bootstrap's re-download as for a corrupt base, and
+    /// bootstrap recreates the now pip-less venv (`managed_venv_has_pip`).
+    /// Site-packages goes first: a base dropped without it rebuilds nothing.
+    pub fn discard_wrong_cpu_runtime(&self) -> Result<()> {
+        retire_venv(&self.venv_dir.join("lib"))?;
+        self.discard_base_interpreter()
+            .with_context(|| format!("removing {}", self.python_dir.display()))
     }
 
     /// Base interpreter present and able to boot (see
@@ -4072,11 +4087,7 @@ impl ToolManager {
                     .join("logs")
                     .join(format!("proxy-{}.log", headroom_proxy_port()));
                 let wheel_log_from = std::fs::metadata(&wheel_log).map_or(0, |m| m.len());
-                let log_file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&log_path)
-                    .with_context(|| format!("opening {}", log_path.display()))?;
+                let log_file = open_log_for_append(&log_path)?;
 
                 // SIGUSR1 -> faulthandler dump of all Python threads into the
                 // proxy log (see SITECUSTOMIZE_PY). The dir holds nothing but
@@ -4302,10 +4313,12 @@ impl ToolManager {
                     // (user 3319, Windows, 2026-11-18): Fast and Ultrafast felt
                     // no faster. Past the budget the rest of the request goes
                     // verbatim and that result is cached, so the prefix stays
-                    // byte-stable. Kill switch: HEADROOM_COMPRESSION_DEADLINE_MS=20000.
+                    // byte-stable. 750 over 1500 (2026-11-25 replay, 420 Claude
+                    // Code requests): stalls over 1s 17 -> 2, tokens saved -1.5%.
+                    // Kill switch: HEADROOM_COMPRESSION_DEADLINE_MS=20000.
                     .env(
                         "HEADROOM_COMPRESSION_DEADLINE_MS",
-                        user_env_or("HEADROOM_COMPRESSION_DEADLINE_MS", "1500"),
+                        user_env_or("HEADROOM_COMPRESSION_DEADLINE_MS", "750"),
                     )
                     // Codex's tool list rides in an `additional_tools` input
                     // item. Compacting its schemas saved ~240-440 tokens per
@@ -4615,16 +4628,31 @@ impl ToolManager {
                 // of RUST-9M's rename (Sentry RUST-9X, launch auto-start on
                 // 0.8.8). Transient by nature; retry briefly before failing
                 // the launch.
-                let spawned = crate::client_adapters::retry_transient_denied(|| command.spawn())
-                    .with_context(|| {
-                        format!(
-                            "starting headroom background process: {} {}",
-                            executable.display(),
-                            args.join(" ")
-                        )
-                    });
-                let Some(mut child) =
-                    spawned_or_next_variant(spawned, idx + 1 < startup_variants.len())?
+                let spawned = crate::client_adapters::retry_transient_denied(|| command.spawn());
+                // The runtime is for another CPU: an Intel Mac's, migrated to
+                // an Apple Silicon Mac without Rosetta (RUST-XR). Every variant
+                // runs the same interpreter, so rebuild instead of trying on.
+                let wrong_cpu = spawned.as_ref().is_err_and(is_wrong_cpu_type);
+                if wrong_cpu {
+                    log::info!(
+                        "headroom runtime is built for another CPU; discarding it so \
+                         bootstrap rebuilds it"
+                    );
+                    if let Err(err) = self.runtime.discard_wrong_cpu_runtime() {
+                        log::error!("discarding the wrong-CPU runtime failed: {err:#}");
+                    }
+                }
+                let spawned = spawned.with_context(|| {
+                    format!(
+                        "starting headroom background process: {} {}",
+                        executable.display(),
+                        args.join(" ")
+                    )
+                });
+                let Some(mut child) = spawned_or_next_variant(
+                    spawned,
+                    !wrong_cpu && idx + 1 < startup_variants.len(),
+                )?
                 else {
                     continue;
                 };
@@ -5265,11 +5293,7 @@ impl ToolManager {
         log_path: &Path,
     ) -> Result<KompressPrefetchOutcome> {
         rotate_log_if_large(log_path);
-        let log_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
-            .with_context(|| format!("opening {}", log_path.display()))?;
+        let log_file = open_log_for_append(log_path)?;
 
         let mut child = crate::proc::command(python)
             .arg("-c")
@@ -5369,11 +5393,7 @@ impl ToolManager {
             .with_context(|| format!("creating {}", logs_dir.display()))?;
         let log_path = logs_dir.join("tiktoken-prefetch.log");
         rotate_log_if_large(&log_path);
-        let log_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .with_context(|| format!("opening {}", log_path.display()))?;
+        let log_file = open_log_for_append(&log_path)?;
 
         let mut child = crate::proc::command(&python)
             .arg("-c")
@@ -9307,7 +9327,17 @@ impl ToolManager {
         });
         match moved {
             Ok(()) => log::info!("serena moved to the python.exe launch"),
-            Err(err) => log::warn!("moving serena to the python.exe launch failed: {err:#}"),
+            Err(err) => {
+                let level = if mcp_helper_refused_by_os(&err) {
+                    log::Level::Info
+                } else {
+                    log::Level::Warn
+                };
+                log::log!(
+                    level,
+                    "moving serena to the python.exe launch failed: {err:#}"
+                )
+            }
         }
     }
 
@@ -9536,8 +9566,7 @@ impl ToolManager {
 
     /// Installs from before the hosted entry run `cmd /c npx -y ...` or
     /// `node <script>`; an enabled one moves over at launch, and a Grok still
-    /// without its package retries. A failure keeps the old entry working, and
-    /// the next launch tries again.
+    /// without its package retries. The next launch retries a failed move.
     pub fn ensure_context7_registration(&self) {
         let _lifecycle = CONTEXT7_LIFECYCLE.lock();
         let grok = grok_home_present();
@@ -9549,7 +9578,17 @@ impl ToolManager {
             .and_then(|package| self.write_context7_receipt(true, package))
         {
             Ok(()) => log::info!("context7 moved to the hosted server"),
-            Err(err) => log::warn!("moving context7 to the hosted server failed: {err:#}"),
+            Err(err) => {
+                let level = if mcp_helper_refused_by_os(&err) {
+                    log::Level::Info
+                } else {
+                    log::Level::Warn
+                };
+                log::log!(
+                    level,
+                    "moving context7 to the hosted server failed: {err:#}"
+                )
+            }
         }
     }
 
@@ -9784,7 +9823,7 @@ impl ToolManager {
         result.map_err(|err| {
             let user_config = err
                 .downcast_ref::<CommandFailure>()
-                .is_some_and(|failure| mcp_helper_failed_on_user_config(&failure.stderr));
+                .is_some_and(mcp_helper_failed_on_user_config);
             let reason = err
                 .downcast_ref::<CommandFailure>()
                 .and_then(|failure| {
@@ -13098,6 +13137,16 @@ fn log_tail(path: &Path, max_bytes: u64) -> String {
     String::from_utf8_lossy(&buf).trim().to_string()
 }
 
+/// Opens one of Headroom's own logs for a child's output. A log another
+/// account owns (Headroom run once under sudo, RUST-XX) is a machine fault:
+/// `env_fault` shows the Home banner and reports it once, and the note keeps
+/// every start that trips on it out of Sentry.
+pub(crate) fn open_log_for_append(path: &Path) -> Result<std::fs::File> {
+    let opened = OpenOptions::new().create(true).append(true).open(path);
+    let note = crate::env_fault::note(path, crate::env_fault::Op::Write, &opened);
+    opened.with_context(|| format!("opening {}{note}", path.display()))
+}
+
 fn rotate_log_if_large(path: &Path) {
     const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
     let too_big = std::fs::metadata(path)
@@ -13404,24 +13453,24 @@ pub(crate) fn pinned_headroom_release() -> Result<HeadroomRelease> {
 fn pinned_headroom_release_for(os: &str, arch: &str) -> Result<HeadroomRelease> {
     let (url, sha256) = match (os, arch) {
         ("macos", "aarch64") => (
-            "https://files.pythonhosted.org/packages/42/b7/1ab4da6f7a091fd1a102b5194828f9a588b6b4f11b522f38b86b125770a3/headroom_ai-0.44.0-cp310-abi3-macosx_11_0_arm64.whl",
-            "9b084f4cd9918af2d0970450ff3e990fffc29a8220dc5e24fa0f33a4dd0359cc",
+            "https://files.pythonhosted.org/packages/f5/38/1530981783c165d4350a5aee0556662ea6459d8edebbc64466acb26f7861/headroom_ai-0.45.0-cp310-abi3-macosx_11_0_arm64.whl",
+            "3b7f9ee266039ab5a8b10c5da5868f9b640f1f949d34005dc26362be526a5165",
         ),
         ("macos", "x86_64") => (
-            "https://files.pythonhosted.org/packages/37/58/cb856a12253468d2c70ea6223531a34558f57f294196f75172343833f164/headroom_ai-0.44.0-cp310-abi3-macosx_10_12_x86_64.whl",
-            "2ab9d0c7ced1b94220597b2a48996693ebc0a61dd1ce38749709ae299b3f51da",
+            "https://files.pythonhosted.org/packages/30/81/47813dbd1591c3fc72dd430a293adbc1c913b198849b27eba2bb361d94fe/headroom_ai-0.45.0-cp310-abi3-macosx_10_12_x86_64.whl",
+            "8a7d039f3f99664b9f8518e1dcb966363d67c75e33a8f28e08c8f2ebc50f2f19",
         ),
         ("linux", "aarch64") => (
-            "https://files.pythonhosted.org/packages/5e/d9/2ff01892de67c0824d024cdb0152e371bb8cd5ced8ed6c2a66ad5c5f13a4/headroom_ai-0.44.0-cp310-abi3-manylinux_2_28_aarch64.whl",
-            "58f2e6ac736fe882f83cae0a3bffad7ce574d12587eb999d6501bffd053a75cd",
+            "https://files.pythonhosted.org/packages/15/8b/8ee31bb6164670f91734b6580422bf2fb5e50517df9494c383afa6a3e459/headroom_ai-0.45.0-cp310-abi3-manylinux_2_28_aarch64.whl",
+            "61bf883957bcd81d3f0ca08f2e0d1af6828fd710ec7dad2a07efe7998b7eb17b",
         ),
         ("linux", "x86_64") => (
-            "https://files.pythonhosted.org/packages/8f/63/39c8f6bd317714bc6a68775be5da5e15bca9e91d5f95e259bc00e6de6f7f/headroom_ai-0.44.0-cp310-abi3-manylinux_2_28_x86_64.whl",
-            "3b5c7fd289e7d227dcd9b896615541ea9d3d37388bd97b3257fc8769c4b7ef70",
+            "https://files.pythonhosted.org/packages/26/bc/aee4580f537985e7b9fa03b5ef2300f9e03828455c457e660911c25e2d6e/headroom_ai-0.45.0-cp310-abi3-manylinux_2_28_x86_64.whl",
+            "75c386fb9d9124ea9259a61567ffa46128759f2695691459c6e7d751f9d4c2ca",
         ),
         ("windows", "x86_64") => (
-            "https://github.com/gglucass/headroom-desktop/releases/download/signed-wheel-0.44.0/headroom_ai-0.44.0-cp310-abi3-win_amd64.whl",
-            "bc7b95ca60485f86cb61ecae3edb023d79a72051a089be8d5a1756e7125671bc",
+            "https://github.com/gglucass/headroom-desktop/releases/download/signed-wheel-0.45.0/headroom_ai-0.45.0-cp310-abi3-win_amd64.whl",
+            "08efc2c5a4da327eef4072c23d2786bcfba5a19fedfa19603d4854ed04700e29",
         ),
         (os, arch) => bail!("unsupported headroom-ai wheel target: {os}/{arch}"),
     };
@@ -13430,7 +13479,7 @@ fn pinned_headroom_release_for(os: &str, arch: &str) -> Result<HeadroomRelease> 
     // unsigned one of every new release, and the upgrade rolled back to a wheel
     // the pinned vendors skip (RUST-W1). The index fallback stays PyPI's file.
     let index_sha256 = match os {
-        "windows" => "a7853a0d81f1e3f6d4b00de6114791732ff458c09b8af05a06c4ae2d8c492d68",
+        "windows" => "9ddcf12e6a70c73525783a7db31b7261a612215e47dcedec2e94d72260aa2648",
         _ => sha256,
     };
 
@@ -16860,32 +16909,60 @@ fn is_outdated_claude_manifest(err: &anyhow::Error) -> bool {
     })
 }
 
-/// True when every registrar an MCP helper's exit line names (`codex: <why>;
-/// claude: <why>`) failed on a config file the user broke, which the client
-/// that owns it cannot read either (RUST-R6: `~/.codex/config.toml is not valid
-/// TOML`, retried and reported on every launch). Wheel 0.41.0's marker-span
-/// rewrite refuses a parseable file it cannot rewrite safely as `does not
-/// parse, or the Headroom block holds entries...`, same class. One real
-/// failure beside it still reports.
-fn mcp_helper_failed_on_user_config(stderr: &str) -> bool {
-    let Some(line) = stderr.lines().rev().find(|line| !line.trim().is_empty()) else {
+/// True when every failing registrar refused a config it could not parse or
+/// safely rewrite. One different failure beside it still reports.
+fn mcp_helper_failed_on_user_config(failure: &CommandFailure) -> bool {
+    mcp_helper_failed_only_on(failure, |detail| {
+        [
+            " is not valid TOML",
+            " is not valid JSON",
+            " does not parse, or the Headroom block holds",
+        ]
+        .iter()
+        .any(|reason| detail.contains(reason))
+    })
+}
+
+/// True when the OS refused every failing registrar's file write (RUST-Y5).
+fn mcp_helper_refused_by_os(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<CommandFailure>().is_some_and(|failure| {
+        mcp_helper_failed_only_on(failure, |detail| {
+            detail.starts_with("could not write ")
+                && [": [Errno 1] ", ": [Errno 13] ", ": [WinError 5] "]
+                    .iter()
+                    .any(|reason| detail.contains(reason))
+        })
+    })
+}
+
+fn mcp_helper_failed_only_on(failure: &CommandFailure, matches: impl Fn(&str) -> bool) -> bool {
+    if failure.exit_code != Some(1) {
+        return false;
+    }
+    let Some(record) = failure
+        .stdout
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .and_then(|line| line.strip_prefix("headroom-mcp-failures: "))
+    else {
         return false;
     };
-    let failures: usize = ["claude: ", "codex: ", "grok: ", "opencode: "]
-        .iter()
-        .map(|name| {
-            usize::from(line.starts_with(name)) + line.matches(&format!("; {name}")).count()
+    let Ok(failures) = serde_json::from_str::<Vec<(String, String)>>(record) else {
+        return false;
+    };
+    !failures.is_empty()
+        && failures.iter().all(|(agent, detail)| {
+            // The wheel includes both errors when Claude's CLI fails and
+            // its file fallback fails too. Only classify the fallback.
+            let detail = if agent == "claude" && detail.starts_with("CLI: ") {
+                detail
+                    .rsplit_once("; file: ")
+                    .map_or(detail.as_str(), |(_, detail)| detail)
+            } else {
+                detail
+            };
+            matches(detail)
         })
-        .sum();
-    let unparseable = [
-        " is not valid TOML",
-        " is not valid JSON",
-        " does not parse, or the Headroom block holds",
-    ]
-    .iter()
-    .map(|reason| line.matches(reason).count())
-    .sum::<usize>();
-    failures > 0 && failures == unparseable
 }
 
 /// First Claude Code release with `claude plugin marketplace add`. 2.0.12-2.0.15
@@ -17021,16 +17098,17 @@ fn exit_status_signal(status: &std::process::ExitStatus) -> Option<i32> {
 }
 
 /// Returns true when an `anyhow::Error` from a `headroom <subcommand>` shell-out
-/// looks like the venv is missing pinned dependencies — i.e. Python died with
-/// `ModuleNotFoundError` or `ImportError` before the CLI could run. This is the
-/// recovery signal for a partial install that left the receipt's
+/// looks like the venv is missing a pinned dependency or one of its data
+/// files. This is the recovery signal for a partial install that left the receipt's
 /// `requirementsLockSha256` stamped but the venv contents incomplete.
 fn looks_like_corrupt_venv_error(err: &anyhow::Error) -> bool {
     let Some(failure) = err.downcast_ref::<CommandFailure>() else {
         return false;
     };
     let stderr = failure.stderr.as_str();
-    stderr.contains("ModuleNotFoundError") || stderr.contains("ImportError")
+    stderr.contains("ModuleNotFoundError")
+        || stderr.contains("ImportError")
+        || !crate::missing_dependency_modules(stderr).is_empty()
 }
 
 /// Set the first time the startup path reinstalls the headroom wheel to repair
@@ -17072,6 +17150,11 @@ fn spawned_or_next_variant<T>(spawned: Result<T>, has_next: bool) -> Result<Opti
         }
         Err(err) => Err(err),
     }
+}
+
+/// macOS EBADARCH, "Bad CPU type in executable": the binary is for another CPU.
+fn is_wrong_cpu_type(err: &std::io::Error) -> bool {
+    cfg!(target_os = "macos") && err.raw_os_error() == Some(86)
 }
 
 /// True for a startup exit that means the process was taken down mid-flight
@@ -17722,8 +17805,8 @@ import asyncio
 import json
 from headroom.proxy import helpers, request_body_limit, turn_hooks
 import zstandard
-assert helpers.MAX_REQUEST_BODY_SIZE == 256 * 1024 * 1024
-assert helpers.MAX_DECOMPRESSED_BODY_SIZE == 512 * 1024 * 1024
+assert helpers.MAX_REQUEST_BODY_SIZE == 512 * 1024 * 1024
+assert helpers.MAX_DECOMPRESSED_BODY_SIZE == 1024 * 1024 * 1024
 body = zstandard.ZstdCompressor().compress(b'x' * (179 * 1024 * 1024))
 assert len(helpers._zstd_bounded(body)) == 179 * 1024 * 1024
 
@@ -17742,7 +17825,8 @@ async def check_limit(client, size):
     return called, sent[0]['status']
 
 assert asyncio.run(check_limit('codex', 179 * 1024 * 1024)) == ([True], 200)
-assert asyncio.run(check_limit('codex', 257 * 1024 * 1024)) == ([], 413)
+assert asyncio.run(check_limit('codex', 270_586_518)) == ([True], 200)
+assert asyncio.run(check_limit('codex', 513 * 1024 * 1024)) == ([], 413)
 assert asyncio.run(check_limit('opencode', 179 * 1024 * 1024)) == ([], 413)
 
 image = 'data:image/png;base64,' + 'A' * (24 * 1024 * 1024)
@@ -17995,7 +18079,7 @@ asyncio.run(main())
         // this pins the shape.
         let py = super::SITECUSTOMIZE_PY;
         assert!(py.contains("HEADROOM_TOOL_REF_HINT"));
-        assert!(py.contains(r#"_hd_hint_meta.version("headroom-ai") == "0.44.0""#));
+        assert!(py.contains(r#"_hd_hint_meta.version("headroom-ai") == "0.45.0""#));
         // Wraps the buffered-error seam and post-processes its Response.
         assert!(py.contains("_hd_hint_mod.StreamingMixin._stream_response = _hd_hint_wrapped"));
         assert!(py.contains("def _hd_hint_apply(result):"));
@@ -18485,7 +18569,7 @@ with open(_p, encoding="utf-8") as _f:
             "else {}",
             crate::output_savings::OUTPUT_WARMUP_REPLIES
         )));
-        assert!(py.contains(r#"_hd_ow_meta.version("headroom-ai") == "0.44.0""#));
+        assert!(py.contains(r#"_hd_ow_meta.version("headroom-ai") == "0.45.0""#));
         assert!(py.contains("for _hd_ow_mod in (_hd_ow_pol, _hd_ow_os):"));
         assert!(py.contains("_hd_ow_os.SavingsLedger.record = _hd_ow_record"));
         assert!(py.contains("_hd_ow_os.SavingsRecorder._reload_baseline_locked = _hd_ow_reload"));
@@ -20178,6 +20262,19 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
     }
 
     #[test]
+    fn looks_like_corrupt_venv_error_matches_missing_package_data() {
+        let err = cmd_failure_with_stderr(
+            "FileNotFoundError: [Errno 2] No such file or directory: \
+             '/opt/venv/lib/python3.12/site-packages/litellm/tokenizers/anthropic_tokenizer.json'\n",
+        );
+        assert!(looks_like_corrupt_venv_error(&err));
+        let err = cmd_failure_with_stderr(
+            "FileNotFoundError: [Errno 2] No such file or directory: '/tmp/config.json'\n",
+        );
+        assert!(!looks_like_corrupt_venv_error(&err));
+    }
+
+    #[test]
     fn looks_like_corrupt_venv_error_ignores_unrelated_failures() {
         let err = cmd_failure_with_stderr("error: invalid --proxy-url\n");
         assert!(!looks_like_corrupt_venv_error(&err));
@@ -20660,21 +20757,66 @@ print(ctx.params["intercept_tool_results"], snapshot.is_enabled("tool_result_int
         assert!(message.len() < 400, "{message}");
     }
 
+    fn mcp_helper_failure(failures: &[(&str, &str)]) -> CommandFailure {
+        let report = serde_json::to_string(failures).unwrap();
+        CommandFailure {
+            program: "python3".into(),
+            args: vec!["-c".into(), super::CONTEXT7_MCP_HELPER.into()],
+            stdout: format!("claude: failed\ncodex: already\nheadroom-mcp-failures: {report}\n"),
+            stderr: failures
+                .iter()
+                .map(|(agent, detail)| format!("{agent}: {detail}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+            exit_code: Some(1),
+            signal: None,
+        }
+    }
+
     #[test]
     fn mcp_helper_failure_on_user_config_is_told_apart() {
-        use super::mcp_helper_failed_on_user_config as user_config;
+        let user_config = |failures: &[(&str, &str)]| {
+            super::mcp_helper_failed_on_user_config(&mcp_helper_failure(failures))
+        };
         // RUST-R6, the wheel's registrar wording.
-        let toml = "codex: /Users/u/.codex/config.toml is not valid TOML (Cannot overwrite a value (at line 12, column 5))";
-        assert!(user_config(&format!("Traceback noise\n{toml}\n")));
-        let json = "opencode: /Users/u/.config/opencode/opencode.json exists but is not valid JSON (Expecting ',' delimiter: line 3 column 5 (char 40)); fix it by hand";
-        assert!(user_config(&format!("{toml}; {json}")));
+        let toml = "/Users/u/.codex/config.toml is not valid TOML (Cannot overwrite a value (at line 12, column 5))";
+        assert!(user_config(&[("codex", toml)]));
+        let json = "/Users/u/.config/opencode/opencode.json exists but is not valid JSON (Expecting ',' delimiter: line 3 column 5 (char 40)); fix it by hand";
+        assert!(user_config(&[("codex", toml), ("opencode", json)]));
         // RUST-R6 on wheel 0.41.0: a parseable file the span rewrite refuses.
-        let span = "codex: /Users/u/.codex/config.toml does not parse, or the Headroom block holds entries Headroom could not move out safely; refusing to rewrite it.";
-        assert!(user_config(span));
-        assert!(!user_config(&format!("{span}; claude: removal failed")));
-        assert!(!user_config(&format!("{toml}; claude: removal failed")));
-        assert!(!user_config("codex: removal failed"));
-        assert!(!user_config(""));
+        let span = "/Users/u/.codex/config.toml does not parse, or the Headroom block holds entries Headroom could not move out safely; refusing to rewrite it.";
+        assert!(user_config(&[("codex", span)]));
+        assert!(!user_config(&[
+            ("codex", span),
+            ("claude", "removal failed")
+        ]));
+        assert!(!user_config(&[
+            ("codex", toml),
+            ("claude", "removal failed")
+        ]));
+        assert!(!user_config(&[("codex", "removal failed")]));
+        assert!(!user_config(&[]));
+    }
+
+    #[test]
+    fn mcp_helper_refused_by_the_os_is_told_apart() {
+        let refused = |failures: &[(&str, &str)]| {
+            let err = anyhow::Error::new(mcp_helper_failure(failures))
+                .context("Adding Context7 to your agents failed: see the log");
+            super::mcp_helper_refused_by_os(&err)
+        };
+        // RUST-Y5, the wheel's registrar wording.
+        let eperm = "could not write /Users/u/.claude.json: [Errno 1] Operation not permitted: '/Users/u/..claude.json.a3hg4mlx.tmp'";
+        assert!(refused(&[("claude", eperm)]));
+        let win = r"could not write C:\Users\u\.codex\config.toml: [WinError 5] Access is denied: 'C:\Users\u\.codex\config.toml.tmp'";
+        assert!(refused(&[("claude", eperm), ("codex", win)]));
+        let cli = format!("CLI: Error: EPERM\n    at add_server; file: {eperm}");
+        assert!(refused(&[("claude", &cli)]));
+        assert!(!refused(&[("claude", &cli), ("grok", "removal failed")]));
+        assert!(!refused(&[("claude", "removal failed")]));
+        assert!(!super::mcp_helper_refused_by_os(&anyhow::anyhow!(
+            "{eperm}"
+        )));
     }
 
     #[test]
@@ -24206,6 +24348,53 @@ Always run the linter first.
         );
     }
 
+    /// RUST-XR: an Intel Mac's runtime on an Apple Silicon Mac without Rosetta
+    /// fails every spawn with EBADARCH. The start path drops the base and the
+    /// venv's x86_64 site-packages together, keeping READY so bootstrap
+    /// rebuilds both without an Install click.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_runtime_for_another_cpu_is_discarded_for_a_full_rebuild() {
+        let (_root, runtime, manager) = seed_test_runtime("wrong-cpu-runtime");
+        // A 64-bit Mach-O header for PowerPC64, a CPU no current Mac runs.
+        let base = runtime.standalone_python();
+        fs::create_dir_all(base.parent().unwrap()).unwrap();
+        let mut macho = [0xcf, 0xfa, 0xed, 0xfe, 0x12, 0, 0, 0x01, 0, 0, 0, 0, 2].to_vec();
+        macho.resize(4096, 0);
+        fs::write(&base, &macho).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+        seed_stdlib_landmark(&runtime);
+        let venv_python = runtime.managed_python();
+        fs::create_dir_all(venv_python.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&base, &venv_python).unwrap();
+        let native = runtime
+            .venv_dir
+            .join("lib/python3.12/site-packages/pydantic_core/_pydantic_core.so");
+        fs::create_dir_all(native.parent().unwrap()).unwrap();
+        fs::write(&native, b"x86_64").unwrap();
+        fs::write(runtime.ready_flag(), b"").unwrap();
+        fs::write(runtime.venv_dir.join("pyvenv.cfg"), b"").unwrap();
+        assert!(manager.python_runtime_installed());
+
+        let err = crate::proc::command(&venv_python)
+            .spawn()
+            .expect_err("a foreign-CPU binary must not start");
+        assert!(super::is_wrong_cpu_type(&err), "{err}");
+
+        runtime.discard_wrong_cpu_runtime().unwrap();
+        assert!(!runtime.python_dir.exists(), "the base goes");
+        assert!(
+            !runtime.venv_dir.join("lib").exists(),
+            "its native wheels go"
+        );
+        assert!(runtime.ready_flag().exists());
+        assert!(runtime.tools_dir.join("headroom.json").exists());
+        assert!(
+            manager.base_interpreter_lost(),
+            "READY must route the start to bootstrap's re-download"
+        );
+    }
+
     /// Creates the `os.py` landmark CPython's getpath looks for next to the
     /// base interpreter, and returns its path.
     fn seed_stdlib_landmark(runtime: &ManagedRuntime) -> PathBuf {
@@ -27598,6 +27787,63 @@ assert OpencodeRegistrar().register_server(own).ok"#,
         assert!(!read(".claude.json").contains("npx"));
         assert!(!read(".codex/config.toml").contains("npx"));
         assert!(read(".config/opencode/opencode.json").contains("npx"));
+    }
+
+    #[test]
+    fn serena_cli_and_file_permission_failure_is_recognized_against_the_installed_wheel() {
+        let python =
+            ManagedRuntime::bootstrap_root(&crate::storage::app_data_dir()).managed_python();
+        if !python.exists() || !installed_wheel_is_pinned(&python) {
+            eprintln!("skipping: no managed runtime on the {HEADROOM_PINNED_VERSION} pin");
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let output = crate::proc::command(&python)
+            .args([
+                "-c",
+                r#"import errno, functools, subprocess, sys
+from headroom import mcp_registry
+from headroom.mcp_registry import claude
+
+mcp_registry.ClaudeRegistrar = functools.partial(claude.ClaudeRegistrar, claude_cli="claude")
+claude.run = lambda *a, **kw: subprocess.CompletedProcess(
+    a[0], 1, stderr="Error: EPERM\n    at add_server"
+)
+
+def refuse(path, data):
+    raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+claude._write_json = refuse
+sys.argv = sys.argv[1:]
+exec(sys.argv[0])
+"#,
+                super::SERENA_MCP_HELPER,
+                "register",
+                "/v/Scripts/python.exe",
+                "",
+            ])
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("PATH", home.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("at add_server; file: could not write"),
+            "{stderr}"
+        );
+        let failure = anyhow::Error::new(CommandFailure {
+            program: python.display().to_string(),
+            args: Vec::new(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: stderr.into_owned(),
+            exit_code: output.status.code(),
+            signal: None,
+        });
+        assert!(super::mcp_helper_refused_by_os(&failure), "{failure:#}");
     }
 
     /// The real Serena helper against the installed wheel's registrars, in a

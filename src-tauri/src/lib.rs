@@ -2668,7 +2668,7 @@ const SENTRY_EXTRA_TAIL_BYTES: usize = 12_000;
 /// (RUST-7C). Panicking here loses the very report being assembled, and on the
 /// `bootstrap_abandoned` path it happens during startup, before there is a
 /// window to show anything in.
-fn tail_bytes_for_sentry(text: &str, max_bytes: usize) -> String {
+pub(crate) fn tail_bytes_for_sentry(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_string();
     }
@@ -3475,11 +3475,13 @@ pub(crate) fn capture_headroom_start_failure(context: &str, err: &anyhow::Error)
     // A base interpreter that lost a stdlib file (antivirus quarantine,
     // RUST-SM) is the machine's fault, and the next launch re-downloads the
     // base: Warning, as the upgrade path files the same cause (RUST-K0). So is
-    // a machine out of memory (RUST-BA), which the hint tells the user, and a
-    // zero-filled venv file, which the watchdog's rebuild replaces.
+    // a machine out of memory (RUST-BA), which the hint tells the user, a
+    // zero-filled venv file, which the watchdog's rebuild replaces, and a
+    // runtime for another CPU (RUST-XR), which the start path rebuilds.
     let level = if matches!(
         startup_error_fingerprint_key(Some(technical_err.as_str())),
         Some("startup_runtime_missing_stdlib")
+            | Some("startup_runtime_wrong_cpu")
             | Some("startup_out_of_memory")
             | Some("startup_venv_zero_filled_file")
     ) {
@@ -3623,6 +3625,11 @@ pub(crate) fn startup_error_fingerprint_key(
         Some("startup_loopback_socket_denied")
     } else if is_port_conflict_failure(err) {
         Some("startup_port_conflict")
+    } else if err.contains("Bad CPU type in executable") {
+        // macOS EBADARCH: the runtime is for another CPU, an Intel Mac's
+        // migrated to Apple Silicon without Rosetta (RUST-XR). The start path
+        // discards it and bootstrap rebuilds it, like a lost stdlib below.
+        Some("startup_runtime_wrong_cpu")
     } else if err.contains("No module named 'encodings'")
         || err.contains("init_fs_encoding")
         || crate::tool_manager::is_corrupt_base_stdlib_signal(err)
@@ -3693,9 +3700,12 @@ fn child_exit_is_session_teardown(status: &str) -> bool {
         Some(hex) => u32::from_str_radix(hex, 16).ok(),
         None => code.parse::<u32>().ok(),
     };
-    code.map(|c| c as i32).is_some_and(|c| {
-        c != crate::state::STATUS_DLL_INIT_FAILED && crate::state::is_session_teardown_exit(c)
-    })
+    code.map(|c| c as i32)
+        .is_some_and(child_code_is_session_teardown)
+}
+
+fn child_code_is_session_teardown(code: i32) -> bool {
+    code != crate::state::STATUS_DLL_INIT_FAILED && crate::state::is_session_teardown_exit(code)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4529,12 +4539,31 @@ pub(crate) fn is_missing_headroom_module_signal(text: &str) -> bool {
 /// install) takes a package out after the receipt was stamped, so the lock sha
 /// still matches, no maintenance plan re-syncs it, and every launch dies on
 /// the same import (RUST-BA on 0.9.30: `httpcore`, via `upstream_pinning`).
+/// A package that kept its modules but lost a data file it opens on import
+/// is the same torn install (RUST-XV: litellm without its
+/// `anthropic_tokenizer.json` went to the watchdog's full rebuild).
 /// Our own package and the base stdlib's `encodings` have their own repairs.
 pub(crate) fn missing_dependency_modules(text: &str) -> Vec<&str> {
     const MARKER: &str = "ModuleNotFoundError: No module named '";
+    const MISSING_FILE: &str = "FileNotFoundError: [Errno 2] No such file or directory: ";
     let mut modules: Vec<&str> = text
         .match_indices(MARKER)
         .filter_map(|(at, _)| text[at + MARKER.len()..].split(['\'', '.']).next())
+        .chain(text.match_indices(MISSING_FILE).filter_map(|(at, _)| {
+            let quoted = text[at + MISSING_FILE.len()..].lines().next()?.trim_end();
+            // Python's filename repr uses double quotes when the path has
+            // an apostrophe and no double quotes.
+            let quote = quoted.chars().next()?;
+            if !matches!(quote, '\'' | '"') {
+                return None;
+            }
+            let path = quoted.strip_prefix(quote)?.strip_suffix(quote)?;
+            let mut parts = path.split(['/', '\\']).filter(|part| !part.is_empty());
+            parts.find(|part| *part == "site-packages")?;
+            let package = parts.next()?;
+            parts.next()?;
+            Some(package)
+        }))
         .filter(|m| !m.is_empty() && !m.starts_with("headroom") && *m != "encodings")
         .collect();
     modules.sort_unstable();
@@ -8694,7 +8723,9 @@ pub fn run() {
             // run a bare `headroom init hook ensure`, which exits 127 here
             // because the app ships no `headroom` on PATH. When the plugin is
             // present and no real CLI is visible, replace only that exact hook
-            // command with `exit 0`. No global PATH changes, nothing pointing
+            // command with `exit 0`, and its `Bash|PowerShell` matcher with
+            // one no tool has (/ship refuses while any shell hook exists).
+            // No global PATH changes, nothing pointing
             // at a file of ours that could later go missing, and the same
             // rewrite works on Windows, macOS, and Linux.
             // `HEADROOM_ABSORB_OSS_PLUGIN=0` opts out and restores.
@@ -9811,11 +9842,33 @@ fn learn_failure_agent_api_error_line(text: &str) -> Option<&str> {
             // View details or appeal: https://claude.ai/restricted` -- an
             // account restriction, and the line carries its own appeal link.
             || lower.contains("account is on hold")
+            // RUST-XS: `Claude Code can't use your Claude subscription, usually
+            // because a payment is past due · Pay or renew at
+            // https://claude.ai/settings/billing ...` -- billing on the
+            // user's account, and the line names its own remedy.
+            || lower.contains("use your claude subscription")
             // RUST-Q2/Q4: Codex relaying OpenAI's `ERROR: Selected model is
             // at capacity. Please try a different model.` -- the provider out
             // of capacity for the model the user's Codex config selects.
             || lower.contains("model is at capacity")
     })
+}
+
+/// True when upstream's `` `<cli>` failed (exit N): `` line, N as Python prints
+/// it (unsigned on Windows), is a session teardown exit: something outside
+/// ended the agent CLI mid-analysis and the next scan redoes it. RUST-XN:
+/// `codex exec` ended with 1073807364 (DBG_TERMINATE_PROCESS) while `headroom
+/// learn` itself exited 1, so the learn exit check below never saw it.
+fn learn_failure_agent_cli_torn_down(text: &str) -> bool {
+    text.split_once("failed (exit ")
+        .and_then(|(_, rest)| rest.split(')').next())
+        .is_some_and(|code| child_exit_is_session_teardown(&format!("exit code: {code}")))
+}
+
+fn learn_run_is_session_teardown(exit_code: Option<i32>, diagnosis: &str) -> bool {
+    // The outer process can also fail to initialize under App Control.
+    exit_code.is_some_and(child_code_is_session_teardown)
+        || learn_failure_agent_cli_torn_down(diagnosis)
 }
 
 /// The user-facing remedy for [`learn_failure_agent_api_error_line`].
@@ -10759,10 +10812,8 @@ fn execute_headroom_learn_run(
                 let agent_cli_outdated = learn_failure_is_agent_cli_outdated(diagnosis);
                 // Windows ending the session (a 3am update restart) killed the
                 // run mid-analysis; the next scan redoes it (RUST-QK).
-                let session_teardown = output
-                    .status
-                    .code()
-                    .is_some_and(crate::state::is_session_teardown_exit);
+                let session_teardown =
+                    learn_run_is_session_teardown(output.status.code(), diagnosis);
                 let user_env_condition = path_unreadable
                     || session_teardown
                     || agent_cli_outdated
@@ -17802,6 +17853,48 @@ Some unrelated content.
     }
 
     #[test]
+    fn learn_failure_agent_cli_torn_down_reads_the_clis_own_exit() {
+        // RUST-XN verbatim: Python prints the Windows code unsigned.
+        let codex = "LLM analysis failed: `~\\AppData\\Roaming\\npm\\codex.CMD exec \
+                     --skip-git-repo-check` failed (exit 1073807364):\r\nReading prompt from stdin...";
+        assert!(super::learn_failure_agent_cli_torn_down(codex));
+        assert!(super::learn_failure_agent_cli_torn_down(
+            "`claude -p` failed (exit 3221225786):"
+        ));
+        // An ordinary failure, and one App Control may have caused, still report.
+        for stderr in [
+            "`claude -p` failed (exit 1):\nAPI Error: 500",
+            "`codex exec` failed (exit 3221225794):",
+            "Usage: headroom learn [OPTIONS]",
+        ] {
+            assert!(
+                !super::learn_failure_agent_cli_torn_down(stderr),
+                "{stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn learn_run_reports_dll_init_failure_from_either_process() {
+        use super::learn_run_is_session_teardown;
+
+        // App Control can end headroom learn itself before Python emits stderr.
+        assert!(!learn_run_is_session_teardown(
+            Some(crate::state::STATUS_DLL_INIT_FAILED),
+            ""
+        ));
+        assert!(!learn_run_is_session_teardown(
+            Some(1),
+            "LLM analysis failed: `codex exec` failed (exit 3221225794):"
+        ));
+        assert!(learn_run_is_session_teardown(Some(1073807364), ""));
+        assert!(learn_run_is_session_teardown(
+            Some(1),
+            "LLM analysis failed: `codex exec` failed (exit 1073807364):"
+        ));
+    }
+
+    #[test]
     fn learn_failure_agent_api_error_line_matches_the_cli_api_relay() {
         // One week of RUST-FQ/FS/FF/FN/FP/G9, verbatim: the child CLI's
         // diagnosis on the line after upstream's marker.
@@ -17823,6 +17916,8 @@ Some unrelated content.
             "Your account is on hold and can't use Claude Code. View details or appeal: https://claude.ai/restricted",
             // RUST-Q2/Q4 verbatim, from `codex exec`.
             "ERROR: Selected model is at capacity. Please try a different model.",
+            // RUST-XS verbatim: billing on the account, with its own remedy.
+            "Claude Code can't use your Claude subscription, usually because a payment is past due \u{b7} Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly), or use an Anthropic API key instead",
         ] {
             let stderr = format!("{marker}{diagnosis}\n  Analysis failed: ...\n");
             assert_eq!(
@@ -19020,14 +19115,38 @@ Some unrelated content.
             ),
             ["google"]
         );
-        // Our own package and the base stdlib have their own repairs.
+        // RUST-XV: a package's own data file gone, on macOS and Windows.
+        for tail in [
+            "FileNotFoundError: [Errno 2] No such file or directory: '/Users/u/Library/\
+             Application Support/Headroom/headroom/runtime/venv/lib/python3.12/site-packages/\
+             litellm/litellm_core_utils/tokenizers/anthropic_tokenizer.json'",
+            "FileNotFoundError: [Errno 2] No such file or directory: 'C:\\\\Users\\\\u\\\\\
+             venv\\\\Lib\\\\site-packages\\\\litellm\\\\litellm_core_utils\\\\x.json'",
+        ] {
+            assert_eq!(missing_dependency_modules(tail), ["litellm"], "for: {tail}");
+        }
+        // Our own package and the base stdlib have their own repairs; a
+        // missing file outside site-packages is not a torn package.
         for own in [
             "ModuleNotFoundError: No module named 'headroom.providers.claude'",
             "ModuleNotFoundError: No module named 'encodings'",
             "ImportError: DLL load failed while importing onnxruntime_pybind11_state",
+            "FileNotFoundError: [Errno 2] No such file or directory: \
+             '/Users/u/venv/lib/python3.12/site-packages/headroom/data.json'",
+            "FileNotFoundError: [Errno 2] No such file or directory: '~\\\\AppData\\\\Local\\\\Temp\\\\x'",
         ] {
             assert!(missing_dependency_modules(own).is_empty(), "for: {own}");
         }
+    }
+
+    #[test]
+    fn missing_dependency_modules_reads_python_quoted_package_paths() {
+        let tail = "FileNotFoundError: [Errno 2] No such file or directory: \
+                    \"/Users/O'Neil/site-packages-copy/venv/lib/python3.12/site-packages/litellm/tokenizer.json\"";
+        assert_eq!(missing_dependency_modules(tail), ["litellm"]);
+        let other = "FileNotFoundError: [Errno 2] No such file or directory: \
+                     '/tmp/site-packages-copy/config.json'";
+        assert!(missing_dependency_modules(other).is_empty());
     }
 
     #[test]
@@ -19066,6 +19185,15 @@ Some unrelated content.
             Some("startup_venv_zero_filled_file")
         );
         assert!(super::startup_death_needs_rebuild(Some(zeroed)));
+        // RUST-XR verbatim: an Intel Mac's runtime on Apple Silicon.
+        assert_eq!(
+            startup_error_fingerprint_key(Some(
+                "starting headroom background process: ~/Library/Application Support/Headroom/\
+                 headroom/runtime/venv/bin/python3 -m headroom.proxy.server --port 6768: \
+                 Bad CPU type in executable (os error 86)"
+            )),
+            Some("startup_runtime_wrong_cpu")
+        );
     }
 
     #[test]

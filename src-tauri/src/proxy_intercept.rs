@@ -43,10 +43,10 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 // always-on proxy). 100 MiB clears Anthropic's 32 MB request limit with room to
 // spare for image payloads.
 const MAX_DIRECT_BODY: usize = 100 * 1024 * 1024;
-// The bundled Python proxy decodes up to 512 MiB for image-heavy Codex requests
-// (2x its 256 MiB wire cap). Keep in step with the sitecustomize vendor.
+// The bundled Python proxy decodes up to 1 GiB for image-heavy Codex requests
+// (2x its 512 MiB wire cap). Keep in step with the sitecustomize vendor.
 // Inspect in bounded chunks before handing it a request that it would reject.
-const MAX_CODEX_DECODED_BODY: usize = 512 * 1024 * 1024;
+const MAX_CODEX_DECODED_BODY: usize = 1024 * 1024 * 1024;
 // A measured request can hold up to 100 MiB compressed in this process, and
 // direct forwarding can briefly copy it. Bound total memory across sessions.
 static CODEX_BODY_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -2224,6 +2224,33 @@ async fn run(
         std::thread::spawn(crate::client_adapters::rewire_clients_after_port_reclaimed);
     }
 
+    accept_connections(
+        listener,
+        token_slot,
+        codex_slot,
+        codex_plan_slot,
+        bypass,
+        claude_only_bypass,
+        codex_bypass,
+        fresh_bearer_tx,
+        upstream_base,
+    )
+    .await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn accept_connections(
+    listener: TcpListener,
+    token_slot: SharedToken,
+    codex_slot: CodexRateLimitSlot,
+    codex_plan_slot: CodexPlanSlot,
+    bypass: BypassFlag,
+    claude_only_bypass: BypassFlag,
+    codex_bypass: BypassFlag,
+    fresh_bearer_tx: FreshBearerNotifier,
+    upstream_base: Arc<String>,
+) {
     loop {
         match listener.accept().await {
             Ok((client, _)) => {
@@ -3304,6 +3331,20 @@ fn note_codex_prompt_outcome(
     } else {
         format!("{kind}, {err_type}/{err_code}")
     };
+    // Starlette's plain-text 500 is an exception the backend's handler did not
+    // catch (RUST-R7). uvicorn logs its traceback to stderr, which only the
+    // spawn's capture in the runtime logs dir holds, not `proxy-<port>.log`.
+    let backend_traceback =
+        (status == Some(500) && error_body == b"Internal Server Error").then(|| {
+            let runtime = crate::tool_manager::ManagedRuntime::bootstrap_root(
+                &crate::storage::app_data_dir(),
+            );
+            crate::tool_manager::newest_proxy_log_path(&runtime.logs_dir())
+                .and_then(|log| crate::log_text_since(&log, 0))
+                .as_deref()
+                .and_then(newest_traceback)
+                .unwrap_or_else(|| "no traceback in proxy log".into())
+        });
     sentry::with_scope(
         |scope| {
             scope.set_tag("codex_failure_kind", kind);
@@ -3311,6 +3352,9 @@ fn note_codex_prompt_outcome(
                 scope.set_tag("upstream_status", status);
             }
             scope.set_tag("upstream_request_path", req_path);
+            if let Some(traceback) = &backend_traceback {
+                scope.set_extra("backend_traceback", traceback.as_str().into());
+            }
             if !error_body.is_empty() {
                 scope.set_tag("upstream_error_shape", codex_error_shape_tag(error_body));
                 scope.set_extra("error_body", codex_error_summary(error_body).into());
@@ -3336,6 +3380,60 @@ fn note_codex_prompt_outcome(
             );
         },
     );
+}
+
+/// Extract filenames, frame locations and the exception class. Python can
+/// include request data in exception messages and source excerpts.
+fn newest_traceback(log: &str) -> Option<String> {
+    const HEADER: &str = "Traceback (most recent call last):";
+    let lines: Vec<_> = log.lines().collect();
+    let from = lines
+        .iter()
+        .rposition(|line| line.trim().trim_start_matches("| ") == HEADER)?;
+    let mut block = String::from(HEADER);
+    for &line in &lines[from + 1..] {
+        let line = line.trim_start().strip_prefix("| ").unwrap_or(line);
+        if let Some(frame) = traceback_frame(line) {
+            block.push('\n');
+            block.push_str(&frame);
+            continue;
+        }
+        if line.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let name = line.split_once(':').map_or(line, |(name, _)| name);
+        if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            && name.chars().any(|c| c.is_ascii_lowercase())
+        {
+            block.push('\n');
+            block.push_str(name);
+            return Some(crate::tail_bytes_for_sentry(&block, 4096));
+        }
+        break;
+    }
+    None
+}
+
+fn traceback_frame(line: &str) -> Option<String> {
+    let (path, location) = line.strip_prefix("  File \"")?.split_once("\", line ")?;
+    let (number, function) = location.split_once(", in ")?;
+    let file = path.rsplit(['/', '\\']).next()?;
+    if file.is_empty()
+        || !file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.<>-".contains(&b))
+        || number.parse::<u32>().is_err()
+        || function.is_empty()
+        || !function
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.<>".contains(&b))
+    {
+        return None;
+    }
+    Some(format!("  File \"{file}\", line {number}, in {function}"))
 }
 
 /// A status the user saw as a failed request, for the per-day
@@ -5765,27 +5863,28 @@ mod tests {
     }
 
     use super::{
-        bearer_value_changed, bind_intercept, classify_held_port, codex_error_class,
-        codex_error_shape_tag, codex_error_summary, codex_failure_kind, codex_inband_message,
-        codex_prompt_failed, codex_snapshot_from_usage_payload, codex_window_label,
-        decode_codex_plan_tier, extract_bearer, extract_header_value, find_header_end,
-        grok_upstream_header, held_by_our_other_window, intercept_request_counts,
+        accept_connections, bearer_value_changed, bind_intercept, classify_held_port,
+        codex_error_class, codex_error_shape_tag, codex_error_summary, codex_failure_kind,
+        codex_inband_message, codex_prompt_failed, codex_snapshot_from_usage_payload,
+        codex_window_label, decode_codex_plan_tier, extract_bearer, extract_header_value,
+        find_header_end, grok_upstream_header, held_by_our_other_window, intercept_request_counts,
         is_ccr_retrieve_path, is_claude_session_id, is_client_probe_path, is_codex_request_head,
         is_codex_sse_response, is_compression_refused_error, is_counted_request,
         is_failed_request_status, is_geo_blocked_anthropic_error, is_geo_blocked_codex_error,
         is_geo_blocked_opencode_error, is_grok_inference_path, is_grok_request,
         is_hop_by_hop_request_header, is_hop_by_hop_response_header, is_local_proxy_path,
         is_missing_auth_error, is_openai_path, is_outdated_opencode_error, is_prompt_request_head,
-        is_reportable_upstream_error, is_vscode_claude_ua, ollama_codex_direct_base, os_error_key,
-        parse_codex_rate_limit_headers, parse_request_head, parse_response_status,
-        plugin_direct_url, probe_port, read_http_headers, request_has_header,
-        request_is_loopback_safe, request_uses_chatgpt_auth, response_content_type, run,
-        sanitize_stale_tool_references, should_report_throttled, should_report_upstream_error,
-        stamp_client_header, stamp_codex_client_header, stamp_headroom_bypass_header,
-        stamp_request_header, strip_request_header, take_plugin_route, unreachable_cause,
-        verdict_permits_reuse, verdict_unwires_clients, with_unreachable_cause, BypassFlag,
-        CodexTerminalReader, HeldPortVerdict, ParsedRequestHead, PortProbe, ResponseSniffer,
-        SharedToken, FIRST_OPTIMIZED_REQUEST_REPORTED,
+        is_reportable_upstream_error, is_vscode_claude_ua, newest_traceback,
+        ollama_codex_direct_base, os_error_key, parse_codex_rate_limit_headers, parse_request_head,
+        parse_response_status, plugin_direct_url, probe_port, read_http_headers,
+        request_has_header, request_is_loopback_safe, request_uses_chatgpt_auth,
+        response_content_type, sanitize_stale_tool_references, should_report_throttled,
+        should_report_upstream_error, stamp_client_header, stamp_codex_client_header,
+        stamp_headroom_bypass_header, stamp_request_header, strip_request_header,
+        take_plugin_route, unreachable_cause, verdict_permits_reuse, verdict_unwires_clients,
+        with_unreachable_cause, BypassFlag, CodexTerminalReader, HeldPortVerdict,
+        ParsedRequestHead, PortProbe, ResponseSniffer, SharedToken,
+        FIRST_OPTIMIZED_REQUEST_REPORTED,
     };
     use crate::backend_port;
     use crate::bearer::BearerToken;
@@ -6001,11 +6100,8 @@ mod tests {
             classify_held_port(None, probe, std::time::Duration::from_secs(1), HELD_GRACE);
         assert_eq!(verdict, HeldPortVerdict::Unidentified);
         assert!(!verdict_permits_reuse(&verdict));
-        // Unchanged: a refused connect with nobody named is still draining.
-        let closed = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let closed_port = closed.local_addr().expect("local_addr").port();
-        drop(closed);
-        assert_eq!(probe_port(closed_port).await, PortProbe::Refused);
+        // A refused connect with nobody named is still draining.
+        assert_eq!(probe_port(1).await, PortProbe::Refused);
     }
     use tokio::time::{timeout, Duration};
 
@@ -6344,7 +6440,6 @@ mod tests {
             .await
             .expect("intercept bind");
         let intercept_addr = intercept_listener.local_addr().expect("intercept addr");
-        drop(intercept_listener); // free the port; run() rebinds the same one
         let slot_for_run = token_slot.clone();
         let bypass_for_run: BypassFlag = Arc::new(AtomicBool::new(false));
         // Unroutable on purpose. These tests assert on a local fake backend and
@@ -6356,10 +6451,8 @@ mod tests {
         let upstream_base = Arc::new("http://127.0.0.1:1".to_string());
         let (fresh_bearer_tx, _fresh_bearer_rx) = std::sync::mpsc::channel::<()>();
         let run_task = tokio::spawn(async move {
-            // run() loops forever; the test cancels it via abort below.
-            let _ = run(
-                intercept_addr,
-                false,
+            accept_connections(
+                intercept_listener,
                 slot_for_run,
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(None)),
@@ -6368,13 +6461,10 @@ mod tests {
                 Arc::new(AtomicBool::new(false)),
                 fresh_bearer_tx,
                 upstream_base,
-                Arc::new(Mutex::new(None)),
             )
             .await;
         });
 
-        // Give run() a moment to bind. A brief retry loop on connect is more
-        // reliable than a fixed sleep, since CI can be slow.
         let mut client = None;
         for _ in 0..50 {
             if let Ok(c) = TcpStream::connect(intercept_addr).await {
@@ -6457,15 +6547,13 @@ mod tests {
             .await
             .expect("intercept bind");
         let intercept_addr = intercept_listener.local_addr().expect("intercept addr");
-        drop(intercept_listener);
         let (fresh_bearer_tx, _fresh_bearer_rx) = std::sync::mpsc::channel::<()>();
         // Unroutable on purpose -- see the sibling test: a stray direct fallback
         // must fail fast locally instead of calling api.anthropic.com.
         let upstream_base = Arc::new("http://127.0.0.1:1".to_string());
         let run_task = tokio::spawn(async move {
-            let _ = run(
-                intercept_addr,
-                false,
+            accept_connections(
+                intercept_listener,
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(None)),
@@ -6474,7 +6562,6 @@ mod tests {
                 Arc::new(AtomicBool::new(false)),
                 fresh_bearer_tx,
                 upstream_base,
-                Arc::new(Mutex::new(None)),
             )
             .await;
         });
@@ -6549,12 +6636,10 @@ mod tests {
             .await
             .expect("intercept bind");
         let intercept_addr = intercept_listener.local_addr().expect("intercept addr");
-        drop(intercept_listener);
         let (fresh_bearer_tx, _fresh_bearer_rx) = std::sync::mpsc::channel::<()>();
         let run_task = tokio::spawn(async move {
-            let _ = run(
-                intercept_addr,
-                false,
+            accept_connections(
+                intercept_listener,
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(None)),
@@ -6563,7 +6648,6 @@ mod tests {
                 Arc::new(AtomicBool::new(false)),
                 fresh_bearer_tx,
                 Arc::new("http://127.0.0.1:1".to_string()),
-                Arc::new(Mutex::new(None)),
             )
             .await;
         });
@@ -6648,12 +6732,10 @@ mod tests {
             .await
             .expect("intercept bind");
         let addr = listener.local_addr().expect("intercept addr");
-        drop(listener);
         let (fresh_bearer_tx, _fresh_bearer_rx) = std::sync::mpsc::channel::<()>();
         let task = tokio::spawn(async move {
-            let _ = run(
-                addr,
-                false,
+            accept_connections(
+                listener,
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(None)),
@@ -6662,7 +6744,6 @@ mod tests {
                 Arc::new(AtomicBool::new(false)),
                 fresh_bearer_tx,
                 Arc::new(upstream_base),
-                Arc::new(Mutex::new(None)),
             )
             .await;
         });
@@ -7076,7 +7157,7 @@ mod tests {
         backend_port::reset_for_tests();
     }
 
-    /// A Codex request that would cross the Python decoder's 512 MiB ceiling
+    /// A Codex request that would cross the Python decoder's 1 GiB ceiling
     /// goes to the account's Codex upstream with its zstd bytes unchanged.
     #[tokio::test]
     #[serial]
@@ -7084,7 +7165,7 @@ mod tests {
         use std::io::Write;
 
         // Streaming encoding matches Codex's size-unknown zstd frame. The
-        // compressed body stays tiny, so this test does not allocate 513 MiB.
+        // compressed body stays tiny, so this test does not allocate 1 GiB.
         let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
         let chunk = [b'x'; 64 * 1024];
         for _ in 0..=(super::MAX_CODEX_DECODED_BODY / chunk.len()) {
@@ -7171,12 +7252,10 @@ mod tests {
             .await
             .expect("intercept bind");
         let intercept_addr = intercept_listener.local_addr().expect("intercept addr");
-        drop(intercept_listener);
         let (fresh_bearer_tx, _fresh_bearer_rx) = std::sync::mpsc::channel::<()>();
         let run_task = tokio::spawn(async move {
-            let _ = run(
-                intercept_addr,
-                false,
+            accept_connections(
+                intercept_listener,
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(None)),
@@ -7185,11 +7264,20 @@ mod tests {
                 Arc::new(AtomicBool::new(false)),
                 fresh_bearer_tx,
                 Arc::new("http://127.0.0.1:1".to_string()),
-                Arc::new(Mutex::new(None)),
             )
             .await;
         });
         (intercept_addr, run_task)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn intercept_fixture_reserves_its_address_before_serving() {
+        let (addr, run_task) = start_plain_intercept().await;
+        // The task cannot poll until this test yields. A second process can
+        // claim the fixture's port here if startup released the listener.
+        let competitor = std::net::TcpListener::bind(addr);
+        run_task.abort();
+        assert!(competitor.is_err(), "{addr} was released before serving");
     }
 
     async fn connect_with_retry(addr: SocketAddr) -> TcpStream {
@@ -7317,9 +7405,8 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn codex_websocket_handshake_gets_426_when_it_would_go_direct() {
-        let (probe, dead_backend_addr) = bind_ephemeral().await;
-        drop(probe);
-        backend_port::set(dead_backend_addr.port());
+        // Port 1: see intercept_falls_back_direct_when_backend_is_unreachable.
+        backend_port::set(1);
         let (intercept_addr, run_task) = start_plain_intercept().await;
 
         let mut client = connect_with_retry(intercept_addr).await;
@@ -7386,11 +7473,10 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn intercept_falls_back_direct_when_backend_is_unreachable() {
-        // Pick a backend port that nothing is listening on. Bind+immediately
-        // drop a listener to grab a free port, then connect attempts will fail.
-        let (probe, dead_backend_addr) = bind_ephemeral().await;
-        drop(probe);
-        backend_port::set(dead_backend_addr.port());
+        // A backend port nothing listens on. Port 1, not a freed ephemeral
+        // port: under nextest a parallel test process's bind(0) can take that
+        // port back, and its listener then answers in place of the fallback.
+        backend_port::set(1);
 
         // Mock upstream: answers 200 to whatever arrives. API traffic must
         // land here (per-request direct fallback) instead of getting a 502.
@@ -7414,15 +7500,13 @@ mod tests {
             .await
             .expect("intercept bind");
         let intercept_addr = intercept_listener.local_addr().expect("intercept addr");
-        drop(intercept_listener);
         let slot_for_run = token_slot.clone();
         let bypass_for_run: BypassFlag = Arc::new(AtomicBool::new(false));
         let upstream_base = Arc::new(format!("http://127.0.0.1:{}", upstream_addr.port()));
         let (fresh_bearer_tx, _fresh_bearer_rx) = std::sync::mpsc::channel::<()>();
         let run_task = tokio::spawn(async move {
-            let _ = run(
-                intercept_addr,
-                false,
+            accept_connections(
+                intercept_listener,
                 slot_for_run,
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(None)),
@@ -7431,7 +7515,6 @@ mod tests {
                 Arc::new(AtomicBool::new(false)),
                 fresh_bearer_tx,
                 upstream_base,
-                Arc::new(Mutex::new(None)),
             )
             .await;
         });
@@ -8411,6 +8494,45 @@ mod tests {
         assert_eq!(codex_failure_kind(None, b""), "dropped");
     }
 
+    #[test]
+    fn newest_traceback_keeps_only_the_last_block() {
+        let log = "2026-11-30 08:00:00,000 - headroom.proxy - INFO - early\n\
+            Traceback (most recent call last):\n  File \"a.py\", line 1, in a\nKeyError: 'old'\n\
+            2026-11-30 08:00:01,000 - headroom.proxy - INFO - messages=[{\"content\": \"my prompt\"}]\n\
+            ERROR:    Exception in ASGI application\n\
+            Traceback (most recent call last):\n  File \"b.py\", line 2, in b\n    call(\"sk-ant-abc123\")\n\
+            pydantic_core.ValidationError: 1 validation error for Body\n\
+            input\n  Field required [input_value={'prompt': 'hello'}]\n";
+        assert_eq!(
+            newest_traceback(log).as_deref(),
+            Some(
+                "Traceback (most recent call last):\n  File \"b.py\", line 2, in b\npydantic_core.ValidationError"
+            )
+        );
+        // An exception group indents its own exception line; the next record is not one.
+        let group = "    | Traceback (most recent call last):\n    |   File \"c.py\", line 3, in c\n    \
+            | OSError: boom\n    +------\nINFO:     127.0.0.1:5000 - \"POST /v1/responses HTTP/1.1\" 500\n";
+        assert!(!newest_traceback(group).unwrap().contains("INFO"));
+        assert_eq!(newest_traceback("2026-11-30 - INFO - fine\n"), None);
+    }
+
+    #[test]
+    fn newest_traceback_omits_request_data_from_exception_messages() {
+        for prefix in ["", "    | "] {
+            let log = format!(
+                "{prefix}Traceback (most recent call last):\n\
+                 {prefix}  File \"/Users/private-folder/b.py\", line 2, in handler\n\
+                 {prefix}    raise ValueError(f'Bad prompt: {{prompt}}')\n\
+                 {prefix}ValueError: Bad prompt: confidential project details\n\
+                 {prefix}    More confidential details\n"
+            );
+            assert_eq!(
+                newest_traceback(&log).as_deref(),
+                Some("Traceback (most recent call last):\n  File \"b.py\", line 2, in handler\nValueError")
+            );
+        }
+    }
+
     /// Line shapes from wheel 0.41.0's streaming, passthrough and buffered paths.
     #[test]
     fn unreachable_cause_names_what_the_backend_logged_last() {
@@ -9098,7 +9220,6 @@ mod tests {
             .await
             .expect("intercept bind");
         let intercept_addr = intercept_listener.local_addr().expect("intercept addr");
-        drop(intercept_listener);
         let bypass: BypassFlag = Arc::new(AtomicBool::new(true));
         // Bypass means we never actually contact the backend; pin to an
         // unused loopback port so any accidental connect would fail fast.
@@ -9107,9 +9228,8 @@ mod tests {
         let token_for_run = token_slot.clone();
         let (fresh_bearer_tx, _fresh_bearer_rx) = std::sync::mpsc::channel::<()>();
         let run_task = tokio::spawn(async move {
-            let _ = run(
-                intercept_addr,
-                false,
+            accept_connections(
+                intercept_listener,
                 token_for_run,
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(None)),
@@ -9118,7 +9238,6 @@ mod tests {
                 Arc::new(AtomicBool::new(false)),
                 fresh_bearer_tx,
                 upstream_base_arc,
-                Arc::new(Mutex::new(None)),
             )
             .await;
         });
@@ -9237,25 +9356,21 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn bypass_returns_502_when_upstream_unreachable() {
-        // Bind+drop to grab a free port nothing is listening on.
-        let (probe, dead_addr) = bind_ephemeral().await;
-        drop(probe);
-        let upstream_base = format!("http://127.0.0.1:{}", dead_addr.port());
+        // Port 1, for the reason in intercept_falls_back_direct_when_backend_is_unreachable.
+        let upstream_base = "http://127.0.0.1:1".to_string();
 
         let token_slot: SharedToken = Arc::new(Mutex::new(None));
         let intercept_listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("intercept bind");
         let intercept_addr = intercept_listener.local_addr().expect("intercept addr");
-        drop(intercept_listener);
         let bypass: BypassFlag = Arc::new(AtomicBool::new(true));
         backend_port::set(1);
         let upstream_base_arc = Arc::new(upstream_base);
         let (fresh_bearer_tx, _fresh_bearer_rx) = std::sync::mpsc::channel::<()>();
         let run_task = tokio::spawn(async move {
-            let _ = run(
-                intercept_addr,
-                false,
+            accept_connections(
+                intercept_listener,
                 token_slot,
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(None)),
@@ -9264,7 +9379,6 @@ mod tests {
                 Arc::new(AtomicBool::new(false)),
                 fresh_bearer_tx,
                 upstream_base_arc,
-                Arc::new(Mutex::new(None)),
             )
             .await;
         });
@@ -9392,13 +9506,11 @@ mod tests {
                     .await;
                 received
             });
-            let (probe, intercept_addr) = bind_ephemeral().await;
-            drop(probe);
+            let (intercept_listener, intercept_addr) = bind_ephemeral().await;
             let token_slot: SharedToken = Arc::new(Mutex::new(None));
             let (fresh_bearer_tx, _fresh_bearer_rx) = std::sync::mpsc::channel::<()>();
-            let run_task = tokio::spawn(run(
-                intercept_addr,
-                false,
+            let run_task = tokio::spawn(accept_connections(
+                intercept_listener,
                 token_slot.clone(),
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(None)),
@@ -9408,7 +9520,6 @@ mod tests {
                 fresh_bearer_tx,
                 // Stands in for api.anthropic.com; refuses instantly.
                 Arc::new("http://127.0.0.1:1".to_string()),
-                Arc::new(Mutex::new(None)),
             ));
             let request = b"POST /v1/messages?beta=true HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer glm.key\r\nContent-Length: 0\r\n\r\n";
             let send = || async {
@@ -9489,13 +9600,11 @@ mod tests {
     async fn spawn_direct_intercept(
         bypass: bool,
         claude_only: bool,
-    ) -> (SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>) {
-        let (probe, intercept_addr) = bind_ephemeral().await;
-        drop(probe);
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let (intercept_listener, intercept_addr) = bind_ephemeral().await;
         let (fresh_bearer_tx, _fresh_bearer_rx) = std::sync::mpsc::channel::<()>();
-        let run_task = tokio::spawn(run(
-            intercept_addr,
-            false,
+        let run_task = tokio::spawn(accept_connections(
+            intercept_listener,
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
@@ -9504,7 +9613,6 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             fresh_bearer_tx,
             Arc::new("http://127.0.0.1:1".to_string()),
-            Arc::new(Mutex::new(None)),
         ));
         (intercept_addr, run_task)
     }
@@ -9707,7 +9815,6 @@ mod tests {
             .await
             .expect("intercept bind");
         let intercept_addr = intercept_listener.local_addr().expect("intercept addr");
-        drop(intercept_listener);
         let bypass_for_run: BypassFlag = Arc::new(AtomicBool::new(false));
         // Unroutable on purpose. These tests assert on a local fake backend and
         // must never reach the real API: when a stale backend_port sent them down
@@ -9719,9 +9826,8 @@ mod tests {
         let token_for_run = token_slot.clone();
         let (fresh_bearer_tx, _fresh_bearer_rx) = std::sync::mpsc::channel::<()>();
         let run_task = tokio::spawn(async move {
-            let _ = run(
-                intercept_addr,
-                false,
+            accept_connections(
+                intercept_listener,
                 token_for_run,
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(None)),
@@ -9730,12 +9836,11 @@ mod tests {
                 Arc::new(AtomicBool::new(false)),
                 fresh_bearer_tx,
                 upstream_base,
-                Arc::new(Mutex::new(None)),
             )
             .await;
         });
 
-        // Wait for the intercept to bind, then send the first request.
+        // Send the first request to the original backend.
         let mut first_client = None;
         for _ in 0..50 {
             if let Ok(c) = TcpStream::connect(intercept_addr).await {
@@ -10027,7 +10132,6 @@ mod tests {
             .await
             .expect("intercept bind");
         let intercept_addr = intercept_listener.local_addr().expect("intercept addr");
-        drop(intercept_listener);
         let slot_for_run = token_slot.clone();
         let bypass_for_run: BypassFlag = Arc::new(AtomicBool::new(false));
         // Unroutable on purpose. These tests assert on a local fake backend and
@@ -10039,9 +10143,8 @@ mod tests {
         let upstream_base = Arc::new("http://127.0.0.1:1".to_string());
         let (fresh_bearer_tx, _fresh_bearer_rx) = std::sync::mpsc::channel::<()>();
         let run_task = tokio::spawn(async move {
-            let _ = run(
-                intercept_addr,
-                false,
+            accept_connections(
+                intercept_listener,
                 slot_for_run,
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(None)),
@@ -10050,7 +10153,6 @@ mod tests {
                 Arc::new(AtomicBool::new(false)),
                 fresh_bearer_tx,
                 upstream_base,
-                Arc::new(Mutex::new(None)),
             )
             .await;
         });

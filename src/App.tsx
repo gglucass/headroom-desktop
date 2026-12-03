@@ -1431,7 +1431,7 @@ function DailySavingsChart({
                   domain to the data so the peak bucket fills the plot. */}
               <YAxis domain={[0, "dataMax"]} hide yAxisId="usd" />
               <YAxis domain={[0, "dataMax"]} hide yAxisId="tokens" />
-              <Tooltip content={(props) => <SavingsChartTooltip {...props} chartMode={chartMode} />} cursor={{ fill: "var(--fill-hover)" }} />
+              <Tooltip content={(props) => <SavingsChartTooltip {...props} chartMode={chartMode} />} cursor={{ fill: "var(--fill-hover)", stroke: "none" }} />
               {chartMode === "usd" && (
                 <>
                   <Bar
@@ -8784,19 +8784,6 @@ export default function App() {
                           of tool definitions Headroom kept out of your requests until they were
                           needed. These sit at the front of the cached prefix, so they are priced at
                           the provider's cache-read rate rather than the full input rate.
-                        </p>
-                      </>
-                    ) : null}
-                    {dashboard.savingsBreakdown.cacheSavingsUsd >= 0.005 ? (
-                      <>
-                        <div className="savings-breakdown__row savings-breakdown__row--context">
-                          <span>Prompt caching (your AI client)</span>
-                          <strong>{currency(dashboard.savingsBreakdown.cacheSavingsUsd)}</strong>
-                        </div>
-                        <p className="savings-breakdown__note">
-                          Cache discounts are earned by your coding agent's own prompt caching. Headroom
-                          never counts them as its savings. Headroom compression is cache-aligned:
-                          it only touches content outside the cache.
                         </p>
                       </>
                     ) : null}

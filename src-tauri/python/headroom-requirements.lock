@@ -83,6 +83,9 @@
 #     upstream's v0.44.0 uv.lock; every other pin is unchanged, and the whole
 #     closure resolves wheels-only for arm64 and x86_64 (uv, macOS 14).
 #     litellm stays below the 1.96.2 floor, as at 0.38.0.
+#   - 0.45.0: no pin change. requires_dist only raises the opentelemetry-api
+#     floor to 1.45.2 (pinned since the 2026-11-14 top-up) and adds a `tray`
+#     extra (pillow, pystray) that `all` does not include.
 #   - 0.38.0: one transitive pin topped up to match upstream's #3662 CVE
 #     clearance: anyio 4.14.1 -> 4.14.2 (CVE-2026-63374, CVE-2026-64847),
 #     pure-Python, wheel swap only. requires_dist raised the litellm floor to
@@ -295,8 +298,8 @@ loguru==0.7.3 \
 lxml==6.1.1 \
     --hash=sha256:104c09bda8d2a562824c0e319d0768ce26a779b7601e0931d33b09b53c392ef7 \
     --hash=sha256:25c6997a9a534e016695a0ba06b2f07945de682731ff01065b6d5a4474179da1
-lxml-html-clean==0.4.5 \
-    --hash=sha256:c76fcadd1e5bfb9b8bafc2200d51e4e78eb0dad67f56881c21dfb6484c7e7746
+lxml-html-clean==0.4.7 \
+    --hash=sha256:f93785f536c0a3fd595dabf9fc00aea2d1538ca7953227933576a3586f6f77e5
 magika==1.0.3 \
     --hash=sha256:938d8e033953f2ddeb8c35dc423aa289ca116bfa7a71a778f6e77460f9025803 \
     --hash=sha256:de9af9c96892e610eefc920cca9e71179661d39d9d1d7acc1f28f357bcc8805e
