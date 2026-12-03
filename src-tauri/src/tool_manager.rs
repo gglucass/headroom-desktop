@@ -2726,6 +2726,7 @@ const RTK_SHA256_LINUX_AARCH64: &str =
 const RTK_SHA256_LINUX_X86_64: &str =
     "a28407dc13038bdc9c2a1f5a047b0c636e0c1d495b15523576e2adb992a06a17";
 /// Upstream's Windows zip: what sign-windows-rtk.yml checks before signing.
+#[allow(dead_code)] // read from this file by sign-windows-rtk.yml and bump-addons.py
 const RTK_SHA256_WINDOWS_X86_64: &str =
     "d105aaaa55822252f04ac28989e9069c1ea61755ca561940d887cb0b89c785fc";
 /// The version and sha256 of the zip Windows installs: upstream's, re-packed
