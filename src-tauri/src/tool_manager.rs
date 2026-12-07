@@ -3252,7 +3252,13 @@ fn classify_kompress_prefetch_failure(tail: &str) -> &'static str {
         || t.contains("client has been closed")
     {
         "network"
-    } else if t.contains("permission denied") {
+    // huggingface_hub words a cache it cannot write as "PermissionError at
+    // <dir>", and macOS refuses an unapproved external volume with EPERM
+    // ("Operation not permitted"), not EACCES (RUST-75 on 0.9.69).
+    } else if t.contains("permission denied")
+        || t.contains("permissionerror")
+        || t.contains("operation not permitted")
+    {
         "permission denied"
     // torch's DLLs need the MSVC redistributable, which a fresh Windows box
     // (notably Server 2022) does not ship. Nothing retriable and nothing the
@@ -19551,6 +19557,21 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
                  Error loading \"...\\torch\\lib\\c10.dll\" or one of its dependencies."
             ),
             "missing native dep"
+        );
+        // RUST-75 on 0.9.69, verbatim: HF_HOME on an external volume.
+        assert_eq!(
+            classify_kompress_prefetch_failure(
+                "OSError: PermissionError at /Volumes/1TB Dock SSD/unsloth/hub/\
+                 models--answerdotai--ModernBERT-base when downloading \
+                 answerdotai/ModernBERT-base. Check cache directory permissions."
+            ),
+            "permission denied"
+        );
+        assert_eq!(
+            classify_kompress_prefetch_failure(
+                "PermissionError: [Errno 1] Operation not permitted"
+            ),
+            "permission denied"
         );
         assert_eq!(
             classify_kompress_prefetch_failure("ValueError: something unexpected"),
