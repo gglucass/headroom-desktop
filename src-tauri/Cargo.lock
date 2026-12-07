@@ -1774,7 +1774,7 @@ dependencies = [
 
 [[package]]
 name = "headroom-desktop"
-version = "0.9.69"
+version = "0.9.70"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

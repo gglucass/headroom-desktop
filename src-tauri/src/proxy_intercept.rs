@@ -3687,6 +3687,7 @@ fn report_upstream_error(
     if is_geo_blocked_codex_error(&body)
         || (client == "claude-code" && is_geo_blocked_anthropic_error(&body))
         || (client == "opencode" && is_geo_blocked_opencode_error(&body))
+        || is_quota_exhausted_error(&body)
     {
         return;
     }
@@ -3867,6 +3868,16 @@ fn is_geo_blocked_anthropic_error(body: &[u8]) -> bool {
 /// whose top-level `type` is `RegionError` (RUST-TS, 4 hosts in 4 days).
 fn is_geo_blocked_opencode_error(body: &[u8]) -> bool {
     codex_error_class(body)[0] == "RegionError"
+}
+
+/// True when the body says the user's provider account is out of quota or
+/// credit: the billing state 402 is skipped for, sent under another status
+/// (RUST-YA: an OpenAI-compatible provider answered opencode 433).
+fn is_quota_exhausted_error(body: &[u8]) -> bool {
+    matches!(
+        codex_error_class(body)[1].as_str(),
+        "insufficient_quota" | "credit_balance_exhausted"
+    )
 }
 
 /// True when OpenCode Zen refused an opencode older than its version floor:
@@ -5874,10 +5885,10 @@ mod tests {
         is_geo_blocked_opencode_error, is_grok_inference_path, is_grok_request,
         is_hop_by_hop_request_header, is_hop_by_hop_response_header, is_local_proxy_path,
         is_missing_auth_error, is_openai_path, is_outdated_opencode_error, is_prompt_request_head,
-        is_reportable_upstream_error, is_vscode_claude_ua, newest_traceback,
-        ollama_codex_direct_base, os_error_key, parse_codex_rate_limit_headers, parse_request_head,
-        parse_response_status, plugin_direct_url, probe_port, read_http_headers,
-        request_has_header, request_is_loopback_safe, request_uses_chatgpt_auth,
+        is_quota_exhausted_error, is_reportable_upstream_error, is_vscode_claude_ua,
+        newest_traceback, ollama_codex_direct_base, os_error_key, parse_codex_rate_limit_headers,
+        parse_request_head, parse_response_status, plugin_direct_url, probe_port,
+        read_http_headers, request_has_header, request_is_loopback_safe, request_uses_chatgpt_auth,
         response_content_type, sanitize_stale_tool_references, should_report_throttled,
         should_report_upstream_error, stamp_client_header, stamp_codex_client_header,
         stamp_headroom_bypass_header, stamp_request_header, strip_request_header,
@@ -10534,6 +10545,21 @@ mod tests {
         ));
         assert!(!is_geo_blocked_anthropic_error(b"<html>forbidden</html>"));
         assert!(!is_geo_blocked_anthropic_error(b""));
+    }
+
+    #[test]
+    fn quota_exhausted_error_reads_the_code_whatever_the_status() {
+        // RUST-YA's body, sent with a 433.
+        assert!(is_quota_exhausted_error(
+            br#"{"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"m"}}"#
+        ));
+        assert!(is_quota_exhausted_error(
+            br#"{"error":{"type":"invalid_request_error","code":"credit_balance_exhausted"}}"#
+        ));
+        assert!(!is_quota_exhausted_error(
+            br#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded"}}"#
+        ));
+        assert!(!is_quota_exhausted_error(b""));
     }
 
     #[test]

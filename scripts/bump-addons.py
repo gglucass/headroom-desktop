@@ -43,7 +43,10 @@ ADDONS = {
         },
         "check": "CI installs this rtk on Linux and macOS and runs the real rewrite hook on it "
         "(`pinned_rtk_keeps_the_hook_contract`). Read the changelog for changes to "
-        "`rtk rewrite`, its exit codes, or `rtk gain`.",
+        "`rtk rewrite`, its exit codes, or `rtk gain`. Windows installs a signed re-pack: "
+        "push tag `signed-rtk-<version>` from this branch (sign-windows-rtk.yml) and paste "
+        "its sha256 into RTK_SIGNED_WINDOWS_X86_64; `windows_installs_the_signed_rtk_of_the_pin` "
+        "fails until then.",
     },
     "codebase-memory": {
         "github": "DeusData/codebase-memory-mcp",

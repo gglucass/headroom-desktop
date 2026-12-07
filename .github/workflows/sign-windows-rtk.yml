@@ -1,0 +1,97 @@
+name: Sign Windows rtk
+
+# Publishes rtk-oss's Windows zip with rtk.exe Authenticode-signed, so Smart App
+# Control runs it (customer report 2026-12-03: 215 blocks in 42 minutes). Push a
+# tag `signed-rtk-<version>` on a commit whose RTK_VERSION is that version, then
+# paste the printed sha256 into RTK_SIGNED_WINDOWS_X86_64 in tool_manager.rs.
+# A tag push, not a dispatch: workflow_dispatch only sees workflows on main.
+#
+# The asset is FROZEN once a shipped build pins its sha256. Never re-upload it;
+# a re-sign goes to a new tag.
+
+on:
+  push:
+    tags: ["signed-rtk-*"]
+
+permissions:
+  contents: write
+
+jobs:
+  sign:
+    runs-on: windows-latest
+    env:
+      # Read by artifact-signing-cli, as in the release workflows.
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      ASSET: rtk-oss-x86_64-pc-windows-msvc.zip
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+
+      - name: Install Azure Artifact Signing CLI
+        # Pinned on purpose: this binary runs with the signing secrets in env.
+        run: cargo install artifact-signing-cli --version =0.11.0 --locked
+
+      - name: Fetch rtk's zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          src=src-tauri/src/tool_manager.rs
+          version="${GITHUB_REF_NAME#signed-rtk-}"
+          pin=$(sed -n 's/^const RTK_VERSION: &str = "\(.*\)";/\1/p' "$src")
+          [ "$version" = "$pin" ] || { echo "tag $version is not the pinned RTK_VERSION $pin"; exit 1; }
+          sha=$(grep -A1 '^const RTK_SHA256_WINDOWS_X86_64' "$src" | grep -o '[0-9a-f]\{64\}')
+          curl -fsSL --retry 5 -o upstream.zip "https://github.com/rtk-ai/rtk/releases/download/v$version/$ASSET"
+          echo "$sha  upstream.zip" | sha256sum -c -
+          python -c "import sys, zipfile; z = zipfile.ZipFile('upstream.zip'); assert sorted(z.namelist()) == ['LICENSE', 'rtk.exe'], z.namelist(); z.extractall('work')"
+
+      - name: Sign rtk.exe
+        shell: bash
+        # Same endpoint, account and profile as tauri.conf.json's signCommand.
+        run: artifact-signing-cli -e https://neu.codesigning.azure.net -a extra-headroom -c extraheadroom -d Headroom work/rtk.exe
+
+      - name: Check the signature and run it
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature work/rtk.exe
+          if ($sig.Status -ne 'Valid') { throw "rtk.exe signature: $($sig.Status) $($sig.StatusMessage)" }
+          $sig.SignerCertificate.Subject
+          $version = "$env:GITHUB_REF_NAME".Substring("signed-rtk-".Length)
+          $out = & work/rtk.exe --version
+          if ($out -notmatch [regex]::Escape($version)) { throw "rtk.exe --version printed: $out" }
+          $out
+
+      - name: Re-pack the zip
+        shell: bash
+        # Same two entries as upstream's zip; rtk-oss is Apache-2.0, so its
+        # LICENSE ships alongside the signed binary.
+        run: |
+          mkdir out
+          python -c "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED); [z.write('work/' + name, name) for name in ('LICENSE', 'rtk.exe')]; z.close()" "out/$ASSET"
+
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # --latest=false: a full release otherwise becomes releases/latest,
+          # which has no latest.json, and every install's update check 404s.
+          gh release create "$GITHUB_REF_NAME" "out/$ASSET" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --latest=false \
+            --title "Signed Windows rtk ($GITHUB_REF_NAME)" \
+            --notes "rtk-oss ${GITHUB_REF_NAME#signed-rtk-} by RTK AI Labs (https://github.com/rtk-ai/rtk, Apache-2.0), unchanged except that rtk.exe carries Garm Tech BV's Authenticode signature for Smart App Control. Installed by headroom-desktop by URL and sha256."
+          sha=$(sha256sum "out/$ASSET" | cut -d' ' -f1)
+          echo "sha256 $sha" | tee -a "$GITHUB_STEP_SUMMARY"

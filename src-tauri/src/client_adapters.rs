@@ -5466,9 +5466,11 @@ fn codex_sqlite_store_expected() -> bool {
 /// (`read_dir` error) is skipped. Paths are deduped in case the two dirs ever
 /// resolve to the same place. Codex's own logs/goals/memories stores are left
 /// out: they never hold `threads`, and a running Codex keeps them locked past
-/// `busy_timeout`, which was every RUST-TE event (logs_2, goals_1).
+/// `busy_timeout`, which was every RUST-TE event (logs_2, goals_1, and
+/// thread_history_1, whose tables are thread_turns/thread_items, not threads).
 fn discover_codex_state_dbs() -> Vec<PathBuf> {
-    const NON_THREAD_STORES: [&str; 3] = ["logs_", "goals_", "memories_"];
+    const NON_THREAD_STORES: [&str; 5] =
+        ["logs_", "goals_", "memories_", "thread_history_", "queue_"];
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for dir in codex_state_dirs() {
@@ -24020,6 +24022,8 @@ sys.exit(3)
         // RUST-TE: Codex's own non-thread stores, locked by a running Codex.
         std::fs::File::create(codex.join("sqlite").join("logs_2.sqlite")).unwrap();
         std::fs::File::create(codex.join("sqlite").join("goals_1.sqlite")).unwrap();
+        std::fs::File::create(codex.join("thread_history_1.sqlite")).unwrap();
+        std::fs::File::create(codex.join("queue_1.sqlite")).unwrap();
 
         let names: BTreeSet<String> = discover_codex_state_dbs()
             .into_iter()

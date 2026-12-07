@@ -4513,9 +4513,16 @@ pub(crate) fn is_loopback_socket_denied_signal(text: &str) -> bool {
 
 /// The runtime died because the machine could not give it memory as it
 /// started: numpy's OpenBLAS gives up committing its thread buffers (RUST-BA,
-/// Windows 0.9.58). A fresh runtime would die the same way.
+/// Windows 0.9.58), or Windows has no socket buffer space left for asyncio's
+/// self-pipe (RUST-C8 on 0.9.69: WSAENOBUFS). A fresh runtime would die the
+/// same way.
 pub(crate) fn is_out_of_memory_signal(text: &str) -> bool {
-    text.contains("OpenBLAS error: Memory allocation")
+    text.contains("OpenBLAS error: Memory allocation") || is_socket_buffer_exhaustion_signal(text)
+}
+
+/// Match the fatal Python exception. LiteLLM can also log a nonfatal 10055.
+pub(crate) fn is_socket_buffer_exhaustion_signal(text: &str) -> bool {
+    text.contains("OSError: [WinError 10055]")
 }
 
 /// Our own package is in site-packages but not all of it: a torn or partial
@@ -18844,6 +18851,25 @@ Some unrelated content.
             None
         );
         assert_eq!(give_up_startup_key(None, None), None);
+    }
+
+    #[test]
+    fn socket_buffer_exhaustion_is_out_of_memory_not_the_exit_1_bucket() {
+        // RUST-C8 on 0.9.69, verbatim lines: litellm's warning alone is not it.
+        let litellm = "LiteLLM: Failed to fetch remote model cost map from \
+            https://raw.githubusercontent.com/x.json: [WinError 10055] An operation on a socket \
+            could not be performed because the system lacked sufficient buffer space";
+        assert!(!super::is_out_of_memory_signal(litellm));
+        let fatal = format!(
+            "exited with status exit code: 1 before opening port 6768\n--- log tail ---\n\
+             {litellm}\n    lsock.bind((host, 0))\nOSError: [WinError 10055] An operation on a \
+             socket could not be performed because the system lacked sufficient buffer space or \
+             because a queue was full"
+        );
+        assert_eq!(
+            startup_error_fingerprint_key(Some(&fatal)),
+            Some("startup_out_of_memory")
+        );
     }
 
     #[test]
