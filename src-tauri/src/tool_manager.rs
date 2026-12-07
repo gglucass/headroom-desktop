@@ -16179,11 +16179,15 @@ fn plugin_install_failure_reported(category: &str) -> bool {
 /// Headroom does not write (RUST-DQ on 0.9.69: "invalid transport in
 /// `mcp_servers.Roblox_Studio`"). `lower` is already lowercased.
 fn codex_rejects_a_user_mcp_server(lower: &str) -> bool {
-    lower
-        .split("in `mcp_servers.")
-        .nth(1)
-        .and_then(|rest| rest.split(['`', '.']).next())
-        .is_some_and(|name| !matches!(name, "headroom" | "serena" | "context7"))
+    lower.starts_with("codex:")
+        && lower
+            .split_once("in `mcp_servers.")
+            .and_then(|(_, rest)| rest.split_once('`'))
+            .and_then(|(path, _)| path.split('.').next())
+            .is_some_and(|name| {
+                !name.is_empty()
+                    && !matches!(name, "headroom" | "serena" | "context7" | "codebase-memory")
+            })
 }
 
 fn reportable_plugin_failure_category(errors: &[String]) -> Option<&'static str> {
@@ -30303,6 +30307,26 @@ exit 0
         assert!(super::plugin_install_failure_reported(
             "marketplace-missing"
         ));
+    }
+
+    #[test]
+    fn codex_plugin_report_keeps_managed_mcp_config_errors() {
+        let refusal = |name| {
+            format!(
+                "Codex: Error: failed to load bootstrap configuration\n\nCaused by:\n    \
+                 invalid transport\n    in `mcp_servers.{name}.env`"
+            )
+        };
+        for name in ["headroom", "serena", "context7", "codebase-memory"] {
+            assert!(
+                super::reportable_plugin_failure_category(&[refusal(name)]).is_some(),
+                "Headroom can write the {name} entry"
+            );
+        }
+        assert_eq!(
+            super::reportable_plugin_failure_category(&[refusal("Roblox_Studio")]),
+            None
+        );
     }
 
     #[test]
