@@ -5994,16 +5994,44 @@ impl ToolManager {
         }
         let old_python = self.runtime.runtime_dir.join("python.signed-backup");
         let old_venv = self.runtime.runtime_dir.join("venv.signed-backup");
+        // A dir cannot be renamed or removed while a process runs from it, and
+        // since 0.9.64 the VS Code wrapper runs from the base python (RUST-A8):
+        // name the interpreter's holders and any wrapper.
+        let held_by = |err: anyhow::Error, interpreter: PathBuf| -> anyhow::Error {
+            let holders: Vec<String> = [
+                interpreter,
+                crate::client_adapters::claude_remote_control_wrapper_path(),
+            ]
+            .iter()
+            .filter_map(|path| file_holders(path))
+            .flatten()
+            .collect();
+            if holders.is_empty() {
+                err
+            } else {
+                err.context(format!("file held by: {}", holders.join("; ")))
+            }
+        };
         for (live, backup) in [
             (&self.runtime.python_dir, &old_python),
             (&self.runtime.venv_dir, &old_venv),
         ] {
             if backup.exists() {
                 if live.exists() {
-                    Self::retry_fs("clearing old runtime backup", || {
+                    if let Err(err) = Self::retry_fs("clearing old runtime backup", || {
                         std::fs::remove_dir_all(backup)
-                    })
-                    .with_context(|| format!("clearing old {}", backup.display()))?;
+                    }) {
+                        // RUST-A8 on 0.9.69: a stale backup refused removal
+                        // on every launch, and nothing said what held it.
+                        let err = anyhow::Error::new(err)
+                            .context(format!("clearing old {}", backup.display()));
+                        let interpreter = if backup == &old_python {
+                            backup.join("python.exe")
+                        } else {
+                            backup.join("Scripts").join("python.exe")
+                        };
+                        return Err(held_by(err, interpreter));
+                    }
                 } else {
                     Self::retry_fs("restoring interrupted runtime install", || {
                         // direct-write: restore a Headroom-owned runtime directory after an interrupted swap.
@@ -6033,27 +6061,12 @@ impl ToolManager {
                     }
                     let err = anyhow::Error::new(err)
                         .context(format!("backing up previous {}", live.display()));
-                    // A dir cannot be renamed while a process runs from it, and
-                    // since 0.9.64 the VS Code wrapper runs from the base python
-                    // (RUST-A8): name the interpreter's holders and any wrapper.
                     let interpreter = if *live == self.runtime.python_dir {
                         self.runtime.standalone_python()
                     } else {
                         self.runtime.managed_python()
                     };
-                    let holders: Vec<String> = [
-                        interpreter,
-                        crate::client_adapters::claude_remote_control_wrapper_path(),
-                    ]
-                    .iter()
-                    .filter_map(|path| file_holders(path))
-                    .flatten()
-                    .collect();
-                    return Err(if holders.is_empty() {
-                        err
-                    } else {
-                        err.context(format!("file held by: {}", holders.join("; ")))
-                    });
+                    return Err(held_by(err, interpreter));
                 }
             }
         }
