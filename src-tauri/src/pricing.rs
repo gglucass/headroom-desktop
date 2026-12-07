@@ -748,7 +748,7 @@ fn post_grace_start_with_step_to(
     let response = identity
         .apply_headers(builder)
         .json(identity)
-        .send()
+        .send_api()
         .map_err(|err| {
             format!(
                 "grace/start funnel request failed: {}",
@@ -1672,7 +1672,7 @@ pub(crate) fn request_auth_code_with_base_url(
                 email: &trimmed,
                 identity: IdentityPayload::for_state(state),
             })
-            .send()
+            .send_api()
             .map_err(|err| {
                 let msg = transport_failure("request a sign-in code", &err);
                 capture_transport_failure("auth-request-code", &msg, &err);
@@ -1749,7 +1749,7 @@ pub(crate) fn verify_auth_code_with_base_url(
             code: trimmed_code,
             identity: IdentityPayload::for_state(state),
         })
-        .send()
+        .send_api()
         .map_err(|err| {
             let msg = transport_failure("verify your sign-in code", &err);
             capture_transport_failure("auth-verify-code", &msg, &err);
@@ -1862,7 +1862,7 @@ fn send_activation_request(
         let builder = http_client()?
             .post(join_url(base_url, "desktop/account/activate"))
             .header("Authorization", format!("Bearer {token}"));
-        let result = identity.apply_headers(builder).json(payload).send();
+        let result = identity.apply_headers(builder).json(payload).send_api();
 
         let retryable = match &result {
             Err(err) => is_transient_transport_error(err),
@@ -2178,7 +2178,7 @@ fn post_milestone(
             // the snapshot only feeds the admin profile.
             "savings": allowed,
         }))
-        .send()
+        .send_api()
         .is_ok_and(|response| response.status().is_success());
     // The reporter must keep an omitted snapshot eligible for its next poll.
     accepted && (savings.is_none() || allowed.is_some())
@@ -2279,7 +2279,7 @@ pub fn report_weekly_limit(status: &str, cap_percent: Option<f64>) {
             "status": status,
             "cap_percent": cap_percent.map(|p| p.round() as i64),
         }))
-        .send();
+        .send_api();
 }
 
 pub fn create_checkout_session(
@@ -2308,7 +2308,7 @@ pub(crate) fn create_checkout_session_with_base_url(
             billing_period,
             pricing_model: "intro",
         })
-        .send()
+        .send_api()
         .map_err(|err| transport_failure("start checkout", &err))?;
 
     end_session_on_401("start checkout", &response)?;
@@ -2353,7 +2353,7 @@ pub(crate) fn change_subscription_plan_with_base_url(
             billing_period,
             pricing_model: "intro",
         })
-        .send()
+        .send_api()
         .map_err(|err| transport_failure("change your plan", &err))?;
 
     end_session_on_401("change your plan", &response)?;
@@ -2382,7 +2382,7 @@ pub(crate) fn reactivate_subscription_with_base_url(base_url: &str) -> Result<()
     let response = http_client()?
         .post(join_url(base_url, "desktop/subscriptions/reactivate"))
         .header("Authorization", format!("Bearer {token}"))
-        .send()
+        .send_api()
         .map_err(|err| transport_failure("reactivate your subscription", &err))?;
 
     end_session_on_401("reactivate your subscription", &response)?;
@@ -2414,7 +2414,7 @@ pub(crate) fn apply_referral_code_with_base_url(base_url: &str, code: &str) -> R
         .post(join_url(base_url, "desktop/account/referral"))
         .header("Authorization", format!("Bearer {token}"))
         .json(&serde_json::json!({ "code": code.trim() }))
-        .send()
+        .send_api()
         .map_err(|err| transport_failure("add your referral code", &err))?;
 
     end_session_on_401("add your referral code", &response)?;
@@ -2451,7 +2451,7 @@ pub(crate) fn get_billing_portal_url_with_base_url(
         request = request.query(&[("target", target_value)]);
     }
     let response = request
-        .send()
+        .send_api()
         .map_err(|err| transport_failure("open the billing portal", &err))?;
 
     end_session_on_401("open the billing portal", &response)?;
@@ -2491,7 +2491,7 @@ pub(crate) fn submit_cancellation_intent_with_base_url(
         .post(join_url(base_url, "desktop/cancellation_intent"))
         .header("Authorization", format!("Bearer {token}"))
         .json(&serde_json::json!({ "reason": reason, "note": note }))
-        .send()
+        .send_api()
         .map_err(|err| transport_failure("send your note", &err))?;
 
     end_session_on_401("send your note", &response)?;
@@ -4402,7 +4402,7 @@ fn fetch_grace_start_with_base_url(
     let response = identity
         .apply_headers(builder)
         .json(identity)
-        .send()
+        .send_api()
         // The chain, not {err}: reqwest 0.12's Display stops at "error sending
         // request", so RUST-78's `error` extra could not tell a DNS block from
         // a firewall from TLS interception. Never shown to the user.
@@ -4472,7 +4472,7 @@ fn fetch_public_config() -> Option<PublicConfig> {
         // Device id drives server-side bucketing of the paywall-first
         // experiment; the endpoint stays unauthenticated.
         .header("X-Headroom-Device-Id", device::current().machine_id_digest)
-        .send()
+        .send_api()
         .ok()?;
     if !response.status().is_success() {
         return None;
@@ -4498,7 +4498,7 @@ fn fetch_remote_account_with_base_url(
         .header("Authorization", format!("Bearer {token}"));
     // Chain for the sync-failure log, same reason as fetch_grace_start; the
     // user sees merge_background_account_sync's text.
-    let response = identity.apply_headers(builder).send().map_err(|err| {
+    let response = identity.apply_headers(builder).send_api().map_err(|err| {
         let text = format!("send: {}", transport_cause_chain(&err));
         if is_local_filter_drop(&err) {
             RemoteAccountSyncError::FilterBlocked(text)
@@ -4567,7 +4567,54 @@ fn api_base_url() -> String {
     #[cfg(not(debug_assertions))]
     let runtime_env: Option<String> = None;
 
-    resolve_account_api_base_url(runtime_env, option_env!("HEADROOM_ACCOUNT_API_BASE_URL"))
+    let base =
+        resolve_account_api_base_url(runtime_env, option_env!("HEADROOM_ACCOUNT_API_BASE_URL"));
+    let unreachable_at = *CLOUDFLARE_UNREACHABLE_AT.lock();
+    route_around_cloudflare(base, unreachable_at.map(|at| at.elapsed()))
+}
+
+/// The same app as the production base, straight to Railway's edge with no
+/// Cloudflare in front. Spanish ISPs block Cloudflare's shared IPs during
+/// LaLiga matches, which cut users off from sign-in, activation and their plan.
+/// Not the default: Cloudflare adds the CF-IPCountry header that sign-up
+/// attribution and checkout read.
+const DIRECT_ACCOUNT_API_BASE_URL: &str = "https://api.extraheadroom.com/api/v1";
+const PRODUCTION_ACCOUNT_API_BASE_URL: &str = "https://extraheadroom.com/api/v1";
+/// How long calls stay on the direct host after extraheadroom.com failed.
+const DIRECT_API_STICKY: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// When a call to extraheadroom.com last failed to connect or timed out.
+static CLOUDFLARE_UNREACHABLE_AT: parking_lot::Mutex<Option<std::time::Instant>> =
+    parking_lot::Mutex::new(None);
+
+fn route_around_cloudflare(base: String, since_unreachable: Option<std::time::Duration>) -> String {
+    if base == PRODUCTION_ACCOUNT_API_BASE_URL
+        && since_unreachable.is_some_and(|elapsed| elapsed < DIRECT_API_STICKY)
+    {
+        DIRECT_ACCOUNT_API_BASE_URL.to_string()
+    } else {
+        base
+    }
+}
+
+/// `send` for headroom-web calls: a connect failure or timeout on
+/// extraheadroom.com moves the calls after it to the direct host.
+trait SendToApi {
+    fn send_api(self) -> reqwest::Result<reqwest::blocking::Response>;
+}
+
+impl SendToApi for reqwest::blocking::RequestBuilder {
+    fn send_api(self) -> reqwest::Result<reqwest::blocking::Response> {
+        self.send().inspect_err(|err| {
+            let cloudflare_host = err
+                .url()
+                .is_some_and(|url| url.host_str() == Some("extraheadroom.com"));
+            if cloudflare_host && (err.is_connect() || err.is_timeout()) {
+                log::info!("extraheadroom.com unreachable; using the direct API host for 30 min");
+                *CLOUDFLARE_UNREACHABLE_AT.lock() = Some(std::time::Instant::now());
+            }
+        })
+    }
 }
 
 fn join_url(base: &str, path: &str) -> String {
@@ -4673,12 +4720,14 @@ mod tests {
         detect_tier_mismatch, evaluate_pricing_status_with_mismatch, is_identity_complete,
         latch_clamp_start, merge_background_account_sync, parse_oauth_profile_value,
         plan_tier_from_claude_json, plan_tier_header_value, remote_account_to_profile,
-        resolve_account_api_base_url, resolve_tier_mismatch, tier_mismatch_grace_ends_at,
-        ClaudeOauthProfile, ClaudeOauthProfileAccount, ClaudeOauthProfileOrganization,
-        HeadroomSubscriptionTier, IdentityFingerprint, IdentityPayload, LocalPricingState,
-        PricingPromo, RemoteAccountResponse, RemoteAccountSyncError,
-        CONSECUTIVE_UNAUTHORIZED_SYNCS, DEFAULT_ACCOUNT_API_BASE_URL,
-        MAX_CONSECUTIVE_UNAUTHORIZED_SYNCS, TIER_MISMATCH_GRACE_DAYS,
+        resolve_account_api_base_url, resolve_tier_mismatch, route_around_cloudflare,
+        tier_mismatch_grace_ends_at, ClaudeOauthProfile, ClaudeOauthProfileAccount,
+        ClaudeOauthProfileOrganization, HeadroomSubscriptionTier, IdentityFingerprint,
+        IdentityPayload, LocalPricingState, PricingPromo, RemoteAccountResponse,
+        RemoteAccountSyncError, SendToApi, CLOUDFLARE_UNREACHABLE_AT,
+        CONSECUTIVE_UNAUTHORIZED_SYNCS, DEFAULT_ACCOUNT_API_BASE_URL, DIRECT_ACCOUNT_API_BASE_URL,
+        DIRECT_API_STICKY, MAX_CONSECUTIVE_UNAUTHORIZED_SYNCS, PRODUCTION_ACCOUNT_API_BASE_URL,
+        TIER_MISMATCH_GRACE_DAYS,
     };
     use crate::models::{
         BillingPeriod, ClaudeAccountProfile, ClaudeAuthMethod, ClaudePlanTier, CodexPlanTier,
@@ -5517,6 +5566,40 @@ mod tests {
             account.as_ref().and_then(|value| value.subscription_tier),
             Some(HeadroomSubscriptionTier::Pro)
         ));
+    }
+
+    #[test]
+    fn routes_around_cloudflare_for_thirty_minutes_after_it_fails() {
+        let prod = PRODUCTION_ACCOUNT_API_BASE_URL.to_string();
+        let minute = Some(std::time::Duration::from_secs(60));
+        assert_eq!(route_around_cloudflare(prod.clone(), None), prod);
+        assert_eq!(
+            route_around_cloudflare(prod.clone(), minute),
+            DIRECT_ACCOUNT_API_BASE_URL
+        );
+        assert_eq!(
+            route_around_cloudflare(prod.clone(), Some(DIRECT_API_STICKY)),
+            prod
+        );
+        let local = "http://127.0.0.1:3000/api/v1".to_string();
+        assert_eq!(route_around_cloudflare(local.clone(), minute), local);
+    }
+
+    #[test]
+    fn a_failed_connect_to_extraheadroom_com_switches_hosts() {
+        // Resolved to a closed local port, so the connect fails offline.
+        let client = reqwest::blocking::Client::builder()
+            .resolve("extraheadroom.com", "127.0.0.1:1".parse().unwrap())
+            .no_proxy()
+            .tls_built_in_root_certs(false)
+            .build()
+            .unwrap();
+        *CLOUDFLARE_UNREACHABLE_AT.lock() = None;
+        let sent = client
+            .get("https://extraheadroom.com:1/api/v1/desktop/config")
+            .send_api();
+        assert!(sent.is_err());
+        assert!(CLOUDFLARE_UNREACHABLE_AT.lock().is_some());
     }
 
     #[test]
