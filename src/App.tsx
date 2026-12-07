@@ -1948,9 +1948,7 @@ export default function App() {
   // poll. Holds the tips it cleared, so a later tip shows its own dot.
   const [seenTipIdentity, setSeenTipIdentity] = useState<string | null>(null);
   const [activityFeedError, setActivityFeedError] = useState<string | null>(null);
-  const [pricingStatus, setRawPricingStatus] = useState<HeadroomPricingStatus | null>(null);
-  const setPricingStatus = (status: HeadroomPricingStatus) =>
-    setRawPricingStatus(withLastPaidAccount(status));
+  const [pricingStatus, setPricingStatus] = useState<HeadroomPricingStatus | null>(null);
   // Request bytes forwarded unoptimized while gated; see unsavedWhileBlockedLabel.
   const [gatedBypassBytes, setGatedBypassBytes] = useState(0);
   const [cachedPricing] = useState<CachedPricing>(() => readCachedPricing());
@@ -2403,7 +2401,7 @@ export default function App() {
         applyRuntimeStatusIfChanged(runtimeResult);
       }
       if (pricingResult) {
-        setPricingStatus(pricingResult);
+        setPricingStatus(withLastPaidAccount(pricingResult));
       }
       if (launchFlagsResult) {
         setLaunchFlags(launchFlagsResult);
@@ -3625,7 +3623,7 @@ export default function App() {
       // stale until the next poll tick (60s focused, 600s not).
       if (event.payload) {
         pricingStatusOrderRef.current.wrote();
-        setPricingStatus(event.payload);
+        setPricingStatus(withLastPaidAccount(event.payload));
         return;
       }
       void refreshPricingStatus();
@@ -3707,7 +3705,7 @@ export default function App() {
       .then((status) => {
         desktopActivationAttemptsRef.current = 0;
         pricingStatusOrderRef.current.wrote();
-        setPricingStatus(status);
+        setPricingStatus(withLastPaidAccount(status));
       })
       .catch(() => {
         const attempts = (desktopActivationAttemptsRef.current += 1);
@@ -4247,7 +4245,7 @@ export default function App() {
       if (!status) {
         return;
       }
-      setPricingStatus(status);
+      setPricingStatus(withLastPaidAccount(status));
       // While gated, make the wall felt: how much went through unoptimized.
       let unsavedLabel: string | null = null;
       if (!status.optimizationAllowed || status.codex?.optimizationAllowed === false) {
@@ -4657,7 +4655,7 @@ export default function App() {
         code
       });
       pricingStatusOrderRef.current.wrote();
-      setPricingStatus(status);
+      setPricingStatus(withLastPaidAccount(status));
       setAuthCode("");
       setAuthCodeRequestedFor(null);
       reportFunnelStep("email_code_verified");
@@ -4774,7 +4772,7 @@ export default function App() {
       await invoke("sign_out_headroom_account");
       const status = await invoke<HeadroomPricingStatus>("get_headroom_pricing_status");
       pricingStatusOrderRef.current.wrote();
-      setPricingStatus(status);
+      setPricingStatus(withLastPaidAccount(status));
       setAuthCode("");
       setAuthCodeRequestedFor(null);
       setAuthFlowSuccess("Signed out of Headroom.");
