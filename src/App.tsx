@@ -205,6 +205,7 @@ import {
   readCachedPricing,
   resolvedCodexPlanTier,
   subscriptionTierLabel,
+  withLastPaidAccount,
   writeCachedPricing
 } from "./lib/pricing";
 import {
@@ -1947,7 +1948,9 @@ export default function App() {
   // poll. Holds the tips it cleared, so a later tip shows its own dot.
   const [seenTipIdentity, setSeenTipIdentity] = useState<string | null>(null);
   const [activityFeedError, setActivityFeedError] = useState<string | null>(null);
-  const [pricingStatus, setPricingStatus] = useState<HeadroomPricingStatus | null>(null);
+  const [pricingStatus, setRawPricingStatus] = useState<HeadroomPricingStatus | null>(null);
+  const setPricingStatus = (status: HeadroomPricingStatus) =>
+    setRawPricingStatus(withLastPaidAccount(status));
   // Request bytes forwarded unoptimized while gated; see unsavedWhileBlockedLabel.
   const [gatedBypassBytes, setGatedBypassBytes] = useState(0);
   const [cachedPricing] = useState<CachedPricing>(() => readCachedPricing());

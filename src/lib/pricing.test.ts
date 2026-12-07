@@ -11,6 +11,7 @@ import {
   readCachedPricing,
   resolvedCodexPlanTier,
   subscriptionTierLabel,
+  withLastPaidAccount,
   writeCachedPricing,
 } from "./pricing";
 import type { HeadroomPricingStatus } from "./types";
@@ -293,5 +294,51 @@ describe("createPricingStatusOrder", () => {
     expect(order.fetch(async () => makePricingStatus())).toBeNull();
     poll.resolve(makePricingStatus());
     expect(await first).not.toBeNull();
+  });
+});
+
+describe("withLastPaidAccount", () => {
+  const paid = {
+    email: "hello@example.com",
+    trialStartedAt: null,
+    trialEndsAt: null,
+    trialActive: false,
+    subscriptionActive: true,
+    subscriptionTier: "pro" as const,
+    inviteCode: null,
+    acceptedInvitesCount: 0,
+    inviteBonusPercent: 0,
+  };
+  const failedSync = makePricingStatus({
+    authenticated: true,
+    accountSyncError: "Headroom account connected, but your plan details are unavailable right now.",
+  });
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("shows the last paid plan when a sync fails", () => {
+    withLastPaidAccount(makePricingStatus({ authenticated: true, account: paid }));
+    expect(withLastPaidAccount(failedSync).account).toEqual(paid);
+    expect(withLastPaidAccount(failedSync).accountSyncError).toBe(failedSync.accountSyncError);
+  });
+
+  it("forgets the plan once it lapses or the user signs out", () => {
+    withLastPaidAccount(makePricingStatus({ authenticated: true, account: paid }));
+    withLastPaidAccount(
+      makePricingStatus({ authenticated: true, account: { ...paid, subscriptionActive: false } })
+    );
+    expect(withLastPaidAccount(failedSync).account).toBeNull();
+
+    withLastPaidAccount(makePricingStatus({ authenticated: true, account: paid }));
+    withLastPaidAccount(makePricingStatus({ authenticated: false }));
+    expect(withLastPaidAccount(failedSync).account).toBeNull();
+  });
+
+  it("leaves a still-syncing status alone", () => {
+    withLastPaidAccount(makePricingStatus({ authenticated: true, account: paid }));
+    const syncing = makePricingStatus({ authenticated: true });
+    expect(withLastPaidAccount(syncing)).toBe(syncing);
   });
 });

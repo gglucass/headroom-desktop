@@ -139,6 +139,30 @@ export function writeCachedPricing(pricing: CachedPricing) {
   } catch {}
 }
 
+export const LAST_PAID_ACCOUNT_KEY = "headroom.lastPaidAccount";
+
+/// Keeps showing a paid plan through a failed account sync. A blocked network
+/// (Spanish ISPs block Cloudflare's IPs during LaLiga matches; a firewall)
+/// left a paying user with "Plan unavailable" and the plan cards. Display
+/// only: the backend gates never read this, and `is_error_reading` leaves them
+/// untouched on a failed sync.
+export function withLastPaidAccount(status: HeadroomPricingStatus): HeadroomPricingStatus {
+  try {
+    if (status.account || !status.authenticated) {
+      if (status.account?.subscriptionActive) {
+        localStorage.setItem(LAST_PAID_ACCOUNT_KEY, JSON.stringify(status.account));
+      } else {
+        localStorage.removeItem(LAST_PAID_ACCOUNT_KEY);
+      }
+      return status;
+    }
+    const cached = status.accountSyncError ? localStorage.getItem(LAST_PAID_ACCOUNT_KEY) : null;
+    return cached ? { ...status, account: JSON.parse(cached) } : status;
+  } catch {
+    return status;
+  }
+}
+
 /// Orders one window's pricing-status writes so a slow fetch cannot overwrite
 /// a newer status. Every write (sign-in, sign-out, plan change, reactivation,
 /// a status pushed with `pricing-refreshed`) bumps a counter, and a fetch lands
