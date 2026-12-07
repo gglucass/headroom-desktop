@@ -2117,7 +2117,7 @@ fn receipt_requires_atomic_rebuild(previous_version: &str) -> bool {
         None => true,
     }
 }
-const RTK_VERSION: &str = "1.2.0";
+const RTK_VERSION: &str = "1.3.0";
 const MARKITDOWN_PINNED_VERSION: &str = "0.1.9";
 const SERENA_PINNED_VERSION: &str =
     serena_pinned_version(cfg!(all(target_os = "macos", target_arch = "x86_64")));
@@ -2731,17 +2731,17 @@ fn fetch_plugin_version(repo: &str) -> Option<String> {
 }
 const RTK_GAIN_RETRY: Duration = Duration::from_secs(600);
 const RTK_SHA256_MACOS_AARCH64: &str =
-    "1959bd6d89a729ccdee176b7141490bbe750820f032c74f29a752576f2495254";
+    "a6c8188d84e0f412418748febb2fe9ae819bf79974d7822384b072a7f9de10fc";
 const RTK_SHA256_MACOS_X86_64: &str =
-    "48f8cee63ae0b4853f9a77d7839e62ffcca18ef88c408f8a93d4e69986b1ab82";
+    "ba587b28643cdb883985b9546a8c919ca115f443c18d423549276f3211ae9fcb";
 const RTK_SHA256_LINUX_AARCH64: &str =
-    "6d176358458801879b445f1b420e3a9b47d2f0898b4c590f99ff94518654091c";
+    "3b25b27eb22eb07d0d2f65cff338efb93aa96aae6f2e37c92e5c824db848f125";
 const RTK_SHA256_LINUX_X86_64: &str =
-    "a28407dc13038bdc9c2a1f5a047b0c636e0c1d495b15523576e2adb992a06a17";
+    "e24a74d05cc66fe7e4eaa31421198314bbb68ad434570141808c58ee2bf4035a";
 /// Upstream's Windows zip: what sign-windows-rtk.yml checks before signing.
 #[allow(dead_code)] // read from this file by sign-windows-rtk.yml and bump-addons.py
 const RTK_SHA256_WINDOWS_X86_64: &str =
-    "d105aaaa55822252f04ac28989e9069c1ea61755ca561940d887cb0b89c785fc";
+    "dafffdafcaf7213a5ce125e5d1ffe17207ce93bbb7b69214199b0bef11dc1341";
 /// The version and sha256 of the zip Windows installs: upstream's, re-packed
 /// with rtk.exe signed by Garm Tech BV (tag `signed-rtk-<version>`, see
 /// sign-windows-rtk.yml). Smart App Control blocks the unsigned rtk.exe
