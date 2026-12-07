@@ -2167,16 +2167,23 @@ static SERENA_LIFECYCLE: Mutex<()> = Mutex::new(());
 /// run by the venv's python.exe with `-P` (no project dir on sys.path). Serena
 /// otherwise starts it through uvx, which runs a pyright-langserver.exe uv
 /// writes on each machine, and Smart App Control blocks that unsigned launcher
-/// (customer report 2026-12-03). No pyright in the venv, or a serena whose
-/// internals moved, keeps uvx. No double quotes: this lands in agent configs.
+/// (customer report 2026-12-03). Keep uvx if Serena requests a different
+/// version, the venv lacks pyright, or Serena's internals moved. No double
+/// quotes: this lands in agent configs.
 const SERENA_MAIN: &str = concat!(
     "import sys; import os; _cwd = os.path.realpath(os.getcwd()); sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != _cwd]; ",
     r"exec('try:\n",
     r" import importlib.util\n",
+    r" from importlib.metadata import version\n",
     r" from solidlsp.dependency_provider import LanguageServerDependencyProviderUvx as U\n",
     r" uvx = U._build_uvx_base_command\n",
     r" if importlib.util.find_spec(\'pyright\'):\n",
-    r"  U._build_uvx_base_command = staticmethod(lambda package, *rest, **kw: [sys.executable, \'-P\', \'-m\', \'pyright.langserver\'] if package == \'pyright\' else uvx(package, *rest, **kw))\n",
+    r"  installed_version = version(\'pyright\')\n",
+    r"  def launch(package, version, entrypoint, *rest, **kw):\n",
+    r"   if (package, version, entrypoint) == (\'pyright\', installed_version, \'pyright-langserver\'):\n",
+    r"    return [sys.executable, \'-P\', \'-m\', \'pyright.langserver\']\n",
+    r"   return uvx(package, version, entrypoint, *rest, **kw)\n",
+    r"  U._build_uvx_base_command = staticmethod(launch)\n",
     r"except Exception:\n",
     r" pass'); ",
     "from serena.cli import top_level; top_level()",
@@ -25649,20 +25656,28 @@ Always run the linter first.
             fs::create_dir_all(installed.join(package)).unwrap();
             fs::write(installed.join(package).join("__init__.py"), "").unwrap();
         }
+        let version = super::SERENA_PYRIGHT_PINNED_VERSION;
+        let metadata = installed.join(format!("pyright-{version}.dist-info"));
+        fs::create_dir(&metadata).unwrap();
+        fs::write(
+            metadata.join("METADATA"),
+            format!("Name: pyright\nVersion: {version}\n"),
+        )
+        .unwrap();
         // Serena 2.1.0's signature; the fake returns a recognizable uvx line.
         fs::write(
             installed.join("solidlsp/dependency_provider.py"),
-            "class LanguageServerDependencyProviderUvx:\n    @staticmethod\n    def _build_uvx_base_command(package, version, entrypoint, python_version='3.13'):\n        return ['uvx', package]\n",
+            "class LanguageServerDependencyProviderUvx:\n    @staticmethod\n    def _build_uvx_base_command(package, version, entrypoint, python_version='3.13'):\n        return ['uvx', package, version]\n",
         )
         .unwrap();
         fs::write(
             installed.join("serena/cli.py"),
-            "import json, sys\ndef top_level():\n    try:\n        from solidlsp.dependency_provider import LanguageServerDependencyProviderUvx as U\n        out = [U._build_uvx_base_command(p, '1', p) for p in ('pyright', 'ty')]\n    except ImportError:\n        out = None\n    print(json.dumps([sys.executable, out]))\n",
+            "import json, sys\ndef top_level():\n    try:\n        from solidlsp.dependency_provider import LanguageServerDependencyProviderUvx as U\n        launch = U._build_uvx_base_command\n        out = [launch('pyright', sys.argv[2], 'pyright-langserver'), launch('pyright', '1.1.400', 'pyright-langserver'), launch('ty', '1', 'ty')]\n    except ImportError:\n        out = None\n    print(json.dumps([sys.executable, out]))\n",
         )
         .unwrap();
         let run = || {
             let out = crate::proc::command("/usr/bin/python3")
-                .args(["-c", super::SERENA_MAIN, "start-mcp-server"])
+                .args(["-c", super::SERENA_MAIN, "start-mcp-server", version])
                 .current_dir(root.path())
                 .env_remove("PYTHONHOME")
                 .env("PYTHONPATH", &installed)
@@ -25680,7 +25695,11 @@ Always run the linter first.
         let (python, commands) = run();
         assert_eq!(
             commands,
-            serde_json::json!([[python, "-P", "-m", "pyright.langserver"], ["uvx", "ty"]])
+            serde_json::json!([
+                [python, "-P", "-m", "pyright.langserver"],
+                ["uvx", "pyright", "1.1.400"],
+                ["uvx", "ty", "1"]
+            ])
         );
         assert!(!super::SERENA_MAIN.contains('"'));
 
@@ -25688,7 +25707,11 @@ Always run the linter first.
         fs::remove_dir_all(installed.join("pyright")).unwrap();
         assert_eq!(
             run().1,
-            serde_json::json!([["uvx", "pyright"], ["uvx", "ty"]])
+            serde_json::json!([
+                ["uvx", "pyright", version],
+                ["uvx", "pyright", "1.1.400"],
+                ["uvx", "ty", "1"]
+            ])
         );
 
         // A serena without that provider still starts.
