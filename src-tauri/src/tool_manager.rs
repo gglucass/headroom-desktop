@@ -2164,7 +2164,9 @@ static SERENA_LIFECYCLE: Mutex<()> = Mutex::new(());
 /// remove the cwd before importing: a project's serena.py must never run.
 ///
 /// The `exec` sends pyright to the copy in serena's venv (`install_serena_pyright`),
-/// run by the venv's python.exe with `-P` (no project dir on sys.path). Serena
+/// run by the venv's python.exe in isolated mode. On its first run without Node
+/// installed, Pyright starts another Python to bootstrap nodeenv from the project
+/// directory. Exclude that directory from the child's import path as well. Serena
 /// otherwise starts it through uvx, which runs a pyright-langserver.exe uv
 /// writes on each machine, and Smart App Control blocks that unsigned launcher
 /// (customer report 2026-12-03). Keep uvx if Serena requests a different
@@ -2172,20 +2174,24 @@ static SERENA_LIFECYCLE: Mutex<()> = Mutex::new(());
 /// quotes: this lands in agent configs.
 const SERENA_MAIN: &str = concat!(
     "import sys; import os; _cwd = os.path.realpath(os.getcwd()); sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != _cwd]; ",
-    r"exec('try:\n",
+    r"exec('''try:\n",
     r" import importlib.util\n",
     r" from importlib.metadata import version\n",
     r" from solidlsp.dependency_provider import LanguageServerDependencyProviderUvx as U\n",
     r" uvx = U._build_uvx_base_command\n",
-    r" if importlib.util.find_spec(\'pyright\'):\n",
-    r"  installed_version = version(\'pyright\')\n",
+    r" if importlib.util.find_spec('pyright'):\n",
+    r"  installed_version = version('pyright')\n",
     r"  def launch(package, version, entrypoint, *rest, **kw):\n",
-    r"   if (package, version, entrypoint) == (\'pyright\', installed_version, \'pyright-langserver\'):\n",
-    r"    return [sys.executable, \'-P\', \'-m\', \'pyright.langserver\']\n",
+    r"   if (package, version, entrypoint) == ('pyright', installed_version, 'pyright-langserver'):\n",
+    r"    code = ('import os, runpy; '\n",
+    r"            'os.environ.pop(\\'PYTHONPATH\\', None); '\n",
+    r"            'os.environ[\\'PYTHONSAFEPATH\\'] = \\'1\\'; '\n",
+    r"            'runpy.run_module(\\'pyright.langserver\\', run_name=\\'__main__\\', alter_sys=True)')\n",
+    r"    return [sys.executable, '-I', '-c', code]\n",
     r"   return uvx(package, version, entrypoint, *rest, **kw)\n",
     r"  U._build_uvx_base_command = staticmethod(launch)\n",
     r"except Exception:\n",
-    r" pass'); ",
+    r" pass'''); ",
     "from serena.cli import top_level; top_level()",
 );
 /// Serena 2.1.0's own pin (`PYRIGHT_VERSION` in solidlsp's pyright_server.py).
@@ -25651,11 +25657,52 @@ Always run the linter first.
     #[test]
     fn serena_python_launch_runs_pyright_from_its_venv() {
         let root = tempfile::tempdir().unwrap();
-        let installed = root.path().join("site-packages");
+        let run_python = |python: &Path, args: &[&str], pythonpath: Option<&Path>| {
+            let mut command = crate::proc::command(python);
+            command
+                .args(args)
+                .current_dir(root.path())
+                .env_remove("PYTHONHOME")
+                .env_remove("PYTHONSAFEPATH");
+            if let Some(path) = pythonpath {
+                command.env("PYTHONPATH", path);
+            } else {
+                command.env_remove("PYTHONPATH");
+            }
+            let out = command.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        run_python(
+            Path::new("/usr/bin/python3"),
+            &["-m", "venv", "--without-pip", "venv"],
+            None,
+        );
+        let interpreter = root.path().join("venv/bin/python");
+        let installed = PathBuf::from(
+            run_python(
+                &interpreter,
+                &[
+                    "-c",
+                    "import sysconfig; print(sysconfig.get_path('purelib'))",
+                ],
+                None,
+            )
+            .trim(),
+        );
         for package in ["serena", "solidlsp", "pyright"] {
             fs::create_dir_all(installed.join(package)).unwrap();
             fs::write(installed.join(package).join("__init__.py"), "").unwrap();
         }
+        fs::write(
+            installed.join("pyright/langserver.py"),
+            "import json, os, sys\nprint(json.dumps([sys.argv[1:], sys.flags.isolated, os.getenv('PYTHONPATH'), os.getenv('PYTHONSAFEPATH')]))\n",
+        )
+        .unwrap();
         let version = super::SERENA_PYRIGHT_PINNED_VERSION;
         let metadata = installed.join(format!("pyright-{version}.dist-info"));
         fs::create_dir(&metadata).unwrap();
@@ -25676,31 +25723,32 @@ Always run the linter first.
         )
         .unwrap();
         let run = || {
-            let out = crate::proc::command("/usr/bin/python3")
-                .args(["-c", super::SERENA_MAIN, "start-mcp-server", version])
-                .current_dir(root.path())
-                .env_remove("PYTHONHOME")
-                .env("PYTHONPATH", &installed)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
+            let out = run_python(
+                &interpreter,
+                &["-c", super::SERENA_MAIN, "start-mcp-server", version],
+                Some(root.path()),
             );
-            let (python, commands): (String, serde_json::Value) =
-                serde_json::from_slice(&out.stdout).unwrap();
-            (python, commands)
+            serde_json::from_str::<(String, serde_json::Value)>(&out).unwrap()
         };
         let (python, commands) = run();
+        let lsp_command: Vec<String> = serde_json::from_value(commands[0].clone()).unwrap();
+        assert_eq!(lsp_command[0], python);
         assert_eq!(
-            commands,
-            serde_json::json!([
-                [python, "-P", "-m", "pyright.langserver"],
-                ["uvx", "pyright", "1.1.400"],
-                ["uvx", "ty", "1"]
-            ])
+            lsp_command[1], "-I",
+            "Pyright needs an isolated import path"
         );
+        let mut args: Vec<&str> = lsp_command[1..].iter().map(String::as_str).collect();
+        args.push("--stdio");
+        let launched = run_python(Path::new(&python), &args, Some(root.path()));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&launched).unwrap(),
+            serde_json::json!([["--stdio"], 1, null, "1"])
+        );
+        assert_eq!(
+            commands[1],
+            serde_json::json!(["uvx", "pyright", "1.1.400"])
+        );
+        assert_eq!(commands[2], serde_json::json!(["uvx", "ty", "1"]));
         assert!(!super::SERENA_MAIN.contains('"'));
 
         // No pyright in the venv: uvx as before.
