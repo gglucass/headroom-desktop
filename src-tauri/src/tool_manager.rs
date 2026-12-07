@@ -16145,9 +16145,10 @@ fn report_wheel_download_fallback(url: &str, err: &anyhow::Error) {
 /// no CLI for it can be found (RUST-MV), the user's own settings.json does
 /// not parse (RUST-DQ; our own writers already keep that refusal out of
 /// Sentry), its network cannot reach GitHub (the CLI's error says so), or
-/// Claude Code cannot parse its marketplace list (RUST-RA, RUST-XE). Headroom
-/// writes other host config, including Codex's config.toml, so keep generic
-/// config errors reportable.
+/// Claude Code cannot parse its marketplace list (RUST-RA, RUST-XE), or Codex
+/// refuses an MCP server entry that is not Headroom's. Headroom writes other
+/// host config, including Codex's config.toml, so keep generic config errors
+/// reportable.
 fn plugin_install_failure_reported(category: &str) -> bool {
     !matches!(
         category,
@@ -16157,7 +16158,19 @@ fn plugin_install_failure_reported(category: &str) -> bool {
             | "settings-unparseable"
             | "github-unreachable"
             | "claude-marketplace-config-invalid"
+            | "codex-user-mcp-invalid"
     )
+}
+
+/// True when Codex refused its config over an `mcp_servers.<name>` entry that
+/// Headroom does not write (RUST-DQ on 0.9.69: "invalid transport in
+/// `mcp_servers.Roblox_Studio`"). `lower` is already lowercased.
+fn codex_rejects_a_user_mcp_server(lower: &str) -> bool {
+    lower
+        .split("in `mcp_servers.")
+        .nth(1)
+        .and_then(|rest| rest.split(['`', '.']).next())
+        .is_some_and(|name| !matches!(name, "headroom" | "serena" | "context7"))
 }
 
 fn reportable_plugin_failure_category(errors: &[String]) -> Option<&'static str> {
@@ -16249,6 +16262,9 @@ fn plugin_install_failure_category(compact: &str) -> &'static str {
         || lower.contains("is no longer supported")
     {
         "cli-version-skew"
+    } else if codex_rejects_a_user_mcp_server(&lower) {
+        // The user's own MCP server entry; the error names it.
+        "codex-user-mcp-invalid"
     } else if lower.contains("failed to load configuration")
         || lower.contains("failed to load marketplace configuration")
         || lower.contains("duplicate key")
@@ -30022,6 +30038,22 @@ exit 0
                 "host-config-invalid",
             ),
             ("Codex: CLI not found on PATH", "cli-missing"),
+            // RUST-DQ on 0.9.69, verbatim: a third-party MCP entry Codex rejects.
+            (
+                "Codex: marketplace add failed first: command failed (exit 1): \
+                 ~\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin\\codex.EXE plugin marketplace \
+                 add JuliusBrussee/caveman\nstdout:\n\nstderr:\nError: failed to load bootstrap \
+                 configuration\n\nCaused by:\n    invalid transport\n    in \
+                 `mcp_servers.Roblox_Studio`\n",
+                "codex-user-mcp-invalid",
+            ),
+            // The same refusal over Headroom's own entry stays reportable.
+            (
+                "Codex: command failed (exit 1): codex plugin add caveman@caveman\nstderr:\n\
+                 Error: failed to load bootstrap configuration\n\nCaused by:\n    invalid \
+                 transport\n    in `mcp_servers.serena.env`\n",
+                "other",
+            ),
             // RUST-P0 on 0.9.56: git on macOS blocked by an unaccepted Xcode
             // license, then the install's consequence.
             (
@@ -30251,6 +30283,9 @@ exit 0
         ));
         assert!(!super::plugin_install_failure_reported(
             "claude-marketplace-config-invalid"
+        ));
+        assert!(!super::plugin_install_failure_reported(
+            "codex-user-mcp-invalid"
         ));
         assert!(super::plugin_install_failure_reported(
             "marketplace-missing"
