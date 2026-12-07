@@ -9685,6 +9685,14 @@ pub(crate) fn classify_startup_error(raw: &str) -> Option<String> {
                 .into(),
         );
     }
+    // WSAENOBUFS can mean a full socket queue, even with ample system RAM.
+    if crate::is_socket_buffer_exhaustion_signal(raw) {
+        return Some(
+            "Windows could not allocate a socket while Headroom's runtime was starting. \
+             Close some apps, then quit and reopen Headroom."
+                .into(),
+        );
+    }
     // The log tail names it, three lines below the generic exit (RUST-BA).
     // Must precede the exited-before-port branch, which would swallow it.
     if crate::is_out_of_memory_signal(raw) {
@@ -12511,6 +12519,18 @@ mod tests {
         let hint = classify_startup_error(raw).expect("out of memory should classify");
         assert!(hint.contains("ran out of memory"), "got: {hint}");
         assert!(!hint.contains("crashed at startup"), "got: {hint}");
+    }
+
+    #[test]
+    fn classify_startup_error_names_windows_socket_exhaustion() {
+        let raw = "exited with status exit code: 1 before opening port 6768\n--- log tail ---\n\
+                   OSError: [WinError 10055] An operation on a socket could not be performed \
+                   because the system lacked sufficient buffer space or because a queue was full";
+        let hint = classify_startup_error(raw).expect("socket exhaustion should classify");
+        assert!(
+            hint.contains("Windows could not allocate a socket"),
+            "{hint}"
+        );
     }
 
     #[test]

@@ -4515,9 +4515,14 @@ pub(crate) fn is_loopback_socket_denied_signal(text: &str) -> bool {
 /// started: numpy's OpenBLAS gives up committing its thread buffers (RUST-BA,
 /// Windows 0.9.58), or Windows has no socket buffer space left for asyncio's
 /// self-pipe (RUST-C8 on 0.9.69: WSAENOBUFS). A fresh runtime would die the
-/// same way. The fatal line only: litellm logs a non-fatal 10055 earlier.
+/// same way.
 pub(crate) fn is_out_of_memory_signal(text: &str) -> bool {
-    text.contains("OpenBLAS error: Memory allocation") || text.contains("OSError: [WinError 10055]")
+    text.contains("OpenBLAS error: Memory allocation") || is_socket_buffer_exhaustion_signal(text)
+}
+
+/// Match the fatal Python exception. LiteLLM can also log a nonfatal 10055.
+pub(crate) fn is_socket_buffer_exhaustion_signal(text: &str) -> bool {
+    text.contains("OSError: [WinError 10055]")
 }
 
 /// Our own package is in site-packages but not all of it: a torn or partial
