@@ -3489,8 +3489,15 @@ fn with_unreachable_cause(kind: String) -> String {
     let cause = crate::log_text_since(&log, from)
         .as_deref()
         .map_or("unlogged", unreachable_cause);
+    if cause == "pool_timeout" {
+        POOL_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+    }
     format!("{kind}:{cause}")
 }
+
+/// Backend 502s whose cause was the wheel's own pool running dry, for the
+/// watchdog's `PoolWedgeWatch`.
+pub(crate) static POOL_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
 /// The cause on the newest connect-failure line of a wheel log tail: the
 /// streaming and passthrough handlers' and the buffered path's `Request

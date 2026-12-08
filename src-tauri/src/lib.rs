@@ -11850,6 +11850,52 @@ fn auto_pause_notification_body(startup_error: Option<&str>) -> String {
 /// The user's `~/.claude/settings.json` env, hook, and shell blocks stay
 /// intact — `start_headroom` clears bypass and brings Python back up without
 /// needing to re-install anything on disk.
+/// A backend whose upstream pool is wedged still answers /readyz, but fails
+/// every request with a PoolTimeout until it restarts (user 6153 on
+/// 2026-12-07: 147 of 148 Codex requests, all day). One desktop never has the
+/// pool's 500 connections in use at once, so a few pool timeouts close
+/// together mean a wedge, and a restart is the fix a user would make.
+struct PoolWedgeWatch {
+    window_start: std::time::Instant,
+    window_base: u64,
+    last_restart: Option<std::time::Instant>,
+}
+
+impl PoolWedgeWatch {
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+    const STRIKES: u64 = 3;
+    const MIN_RESTART_GAP: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+    fn new(count: u64, now: std::time::Instant) -> Self {
+        Self {
+            window_start: now,
+            window_base: count,
+            last_restart: None,
+        }
+    }
+
+    /// Fed the running pool-timeout count each tick; true when the backend
+    /// should be restarted now.
+    fn should_restart(&mut self, count: u64, now: std::time::Instant) -> bool {
+        // Age first, so a strike never counts once it is a window old.
+        if now.duration_since(self.window_start) >= Self::WINDOW {
+            self.window_start = now;
+            self.window_base = count;
+        }
+        let strikes = count.saturating_sub(self.window_base);
+        let rested = self
+            .last_restart
+            .is_none_or(|at| now.duration_since(at) >= Self::MIN_RESTART_GAP);
+        if strikes < Self::STRIKES || !rested {
+            return false;
+        }
+        self.last_restart = Some(now);
+        self.window_start = now;
+        self.window_base = count;
+        true
+    }
+}
+
 fn spawn_proxy_watchdog(app: AppHandle) {
     const POLL: std::time::Duration = std::time::Duration::from_secs(5);
     const MAX_CONSECUTIVE_FAILURES: u32 = 3;
@@ -11902,6 +11948,10 @@ fn spawn_proxy_watchdog(app: AppHandle) {
         // The proxy's stdout/stderr logs were capped only at spawn, and a proxy
         // runs for days or weeks. Checked every ~5 minutes of ticks.
         let mut ticks_since_log_cap: u32 = 0;
+        let mut pool_wedge = PoolWedgeWatch::new(
+            proxy_intercept::POOL_TIMEOUTS.load(Ordering::Relaxed),
+            std::time::Instant::now(),
+        );
 
         loop {
             std::thread::sleep(POLL);
@@ -12055,6 +12105,21 @@ fn spawn_proxy_watchdog(app: AppHandle) {
                 // End of "down episode" — re-arm Sentry capture so a future
                 // crash fires a fresh event.
                 WATCHDOG_DOWN_CAPTURED.store(false, Ordering::Release);
+                if pool_wedge.should_restart(
+                    proxy_intercept::POOL_TIMEOUTS.load(Ordering::Relaxed),
+                    std::time::Instant::now(),
+                ) {
+                    // warn -> Sentry: one event per restart says how often
+                    // this fires across the fleet.
+                    log::warn!(
+                        "watchdog: backend upstream pool wedged (PoolTimeout); restarting backend"
+                    );
+                    state.stop_headroom();
+                    if let Err(err) = state.resume_runtime() {
+                        log::info!("watchdog: restart after pool wedge failed: {err:#}");
+                    }
+                    continue;
+                }
                 if !kompress_prefetch_spawned {
                     kompress_prefetch_spawned = true;
                     let app_clone = app.clone();
@@ -17639,6 +17704,34 @@ Some unrelated content.
             assert_eq!(calls, 1);
             assert_eq!(outcome, first);
         }
+    }
+
+    #[test]
+    fn pool_wedge_restarts_on_close_strikes_and_rests_between_restarts() {
+        let t0 = std::time::Instant::now();
+        let min = |m: u64| t0 + std::time::Duration::from_secs(m * 60);
+        let mut watch = super::PoolWedgeWatch::new(5, t0);
+        assert!(
+            !watch.should_restart(7, min(1)),
+            "two strikes are not a wedge"
+        );
+        assert!(
+            !watch.should_restart(7, min(11)),
+            "strikes spread past the window age out"
+        );
+        assert!(
+            watch.should_restart(10, min(12)),
+            "three in a window restart"
+        );
+        assert!(
+            !watch.should_restart(20, min(20)),
+            "a wedge right after a restart waits out the gap"
+        );
+        assert!(
+            !watch.should_restart(20, min(43)),
+            "strikes held back by the gap are stale once the pool recovers"
+        );
+        assert!(watch.should_restart(23, min(44)));
     }
 
     #[test]
