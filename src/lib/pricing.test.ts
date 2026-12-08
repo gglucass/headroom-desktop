@@ -319,6 +319,10 @@ describe("withLastPaidAccount", () => {
     localStorage.clear();
   });
 
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("shows the last paid plan when a sync fails", () => {
     withLastPaidAccount(makePricingStatus({ authenticated: true, account: paid }));
     expect(withLastPaidAccount(failedSync).account).toEqual(paid);
@@ -330,6 +334,17 @@ describe("withLastPaidAccount", () => {
     expect(withLastPaidAccount({ ...failedSync, lastAccountEmail: "other@example.com" }).account).toBeNull();
     expect(withLastPaidAccount({ ...failedSync, lastAccountEmail: null }).account).toBeNull();
     expect(withLastPaidAccount({ ...failedSync, lastAccountEmail: " HELLO@example.com " }).account).toEqual(paid);
+  });
+
+  it("stops showing a cached paid plan after its reported end date", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-08T11:00:00Z"));
+    const endingPlan = { ...paid, subscriptionEndsAt: "2026-12-08T12:00:00Z" };
+    withLastPaidAccount(makePricingStatus({ authenticated: true, account: endingPlan }));
+    expect(withLastPaidAccount(failedSync).account).toEqual(endingPlan);
+
+    vi.setSystemTime(new Date(endingPlan.subscriptionEndsAt));
+    expect(withLastPaidAccount(failedSync).account).toBeNull();
   });
 
   it("forgets the plan once it lapses or the user signs out", () => {

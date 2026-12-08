@@ -162,6 +162,9 @@ export function withLastPaidAccount(status: HeadroomPricingStatus): HeadroomPric
     }
     const cached = localStorage.getItem(LAST_PAID_ACCOUNT_KEY);
     const account: HeadroomPricingStatus["account"] = cached ? JSON.parse(cached) : null;
+    if (account?.subscriptionEndsAt && Date.parse(account.subscriptionEndsAt) <= Date.now()) {
+      return status;
+    }
     if (account?.subscriptionActive === true && account.email.trim().toLowerCase() === email) {
       return { ...status, account };
     }
