@@ -9764,7 +9764,12 @@ pub(crate) fn claude_statusline_script_path() -> PathBuf {
 /// "Headroom on, nothing to compress yet" while a routed conversation has saved
 /// nothing, and in yellow "Headroom not active in this session" once Claude
 /// Code reports a response (`current_usage`) Headroom never saw a request for
-/// (a session started before routing was set up). While the pricing gate
+/// (a session started before routing was set up). Only for a response in this
+/// process (`prompt_cache` or `rate_limits` present): `claude --continue`
+/// restores the old transcript's `current_usage` before any new request, which
+/// flagged every resumed conversation, routed or not, until its first reply.
+/// shortcut: an API-key user on a Claude Code without `prompt_cache` never gets
+/// the warning, add another per-process signal if that matters. While the pricing gate
 /// pauses Claude traffic its notice (`paused`) replaces all of that, and while
 /// Headroom does not route Claude Code at all (quit, pause, connector off),
 /// `off` does, both in yellow in every conversation. Silent on unreadable
@@ -9847,7 +9852,7 @@ elif [[ $input =~ \"session_id\"[[:space:]]*:[[:space:]]*\"([A-Za-z0-9-]+)\" ]];
     else
       saved="Headroom on, nothing to compress yet"
     fi
-  elif [[ $input =~ \"current_usage\"[[:space:]]*:[[:space:]]*\{{ ]]; then
+  elif [[ $input =~ \"current_usage\"[[:space:]]*:[[:space:]]*\{{ ]] && [[ $input =~ \"(prompt_cache|rate_limits)\"[[:space:]]*:[[:space:]]*\{{ ]]; then
     saved=$'\033[33mHeadroom not active in this session: restart Claude Code\033[0m'
   else
     saved="Headroom on"
@@ -21103,8 +21108,22 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDe
             "Headroom on\n"
         );
         assert_eq!(
-            render("{\n  \"session_id\": \"unknown\",\n  \"context_window\": {\n    \"current_usage\": {\n      \"input_tokens\": 8\n    }\n  }\n}"),
+            render("{\n  \"session_id\": \"unknown\",\n  \"context_window\": {\n    \"current_usage\": {\n      \"input_tokens\": 8\n    }\n  },\n  \"prompt_cache\": {\n    \"requests\": 1\n  }\n}"),
             "\x1b[33mHeadroom not active in this session: restart Claude Code\x1b[0m\n"
+        );
+        assert_eq!(
+            render(
+                r#"{"session_id":"unknown","context_window":{"current_usage":{"input_tokens":8}},"rate_limits":{}}"#
+            ),
+            "\x1b[33mHeadroom not active in this session: restart Claude Code\x1b[0m\n"
+        );
+        // `claude --continue` restores the transcript's last usage before any
+        // new request: no reply in this process yet, so nothing to flag.
+        assert_eq!(
+            render(
+                r#"{"session_id":"unknown","context_window":{"current_usage":{"input_tokens":8}},"cost":{"total_api_duration_ms":7200}}"#
+            ),
+            "Headroom on\n"
         );
         assert_eq!(render("not json"), "");
 

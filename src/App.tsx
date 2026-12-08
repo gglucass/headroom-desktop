@@ -202,9 +202,11 @@ import {
   type CachedPricing,
   createPricingStatusOrder,
   formatRemainingDays,
+  accountSyncNote,
   readCachedPricing,
   resolvedCodexPlanTier,
   subscriptionTierLabel,
+  withLastPaidAccount,
   writeCachedPricing
 } from "./lib/pricing";
 import {
@@ -2400,7 +2402,7 @@ export default function App() {
         applyRuntimeStatusIfChanged(runtimeResult);
       }
       if (pricingResult) {
-        setPricingStatus(pricingResult);
+        setPricingStatus(withLastPaidAccount(pricingResult));
       }
       if (launchFlagsResult) {
         setLaunchFlags(launchFlagsResult);
@@ -3622,7 +3624,7 @@ export default function App() {
       // stale until the next poll tick (60s focused, 600s not).
       if (event.payload) {
         pricingStatusOrderRef.current.wrote();
-        setPricingStatus(event.payload);
+        setPricingStatus(withLastPaidAccount(event.payload));
         return;
       }
       void refreshPricingStatus();
@@ -3704,7 +3706,7 @@ export default function App() {
       .then((status) => {
         desktopActivationAttemptsRef.current = 0;
         pricingStatusOrderRef.current.wrote();
-        setPricingStatus(status);
+        setPricingStatus(withLastPaidAccount(status));
       })
       .catch(() => {
         const attempts = (desktopActivationAttemptsRef.current += 1);
@@ -4244,7 +4246,7 @@ export default function App() {
       if (!status) {
         return;
       }
-      setPricingStatus(status);
+      setPricingStatus(withLastPaidAccount(status));
       // While gated, make the wall felt: how much went through unoptimized.
       let unsavedLabel: string | null = null;
       if (!status.optimizationAllowed || status.codex?.optimizationAllowed === false) {
@@ -4654,7 +4656,7 @@ export default function App() {
         code
       });
       pricingStatusOrderRef.current.wrote();
-      setPricingStatus(status);
+      setPricingStatus(withLastPaidAccount(status));
       setAuthCode("");
       setAuthCodeRequestedFor(null);
       reportFunnelStep("email_code_verified");
@@ -4771,7 +4773,7 @@ export default function App() {
       await invoke("sign_out_headroom_account");
       const status = await invoke<HeadroomPricingStatus>("get_headroom_pricing_status");
       pricingStatusOrderRef.current.wrote();
-      setPricingStatus(status);
+      setPricingStatus(withLastPaidAccount(status));
       setAuthCode("");
       setAuthCodeRequestedFor(null);
       setAuthFlowSuccess("Signed out of Headroom.");
@@ -6736,6 +6738,7 @@ export default function App() {
     }
     return "Trial expired";
   })();
+  const syncNote = pricingStatus ? accountSyncNote(pricingStatus) : null;
   const upgradeTrialCallout = (() => {
     if (pricingBusy && !pricingStatus) {
       return {
@@ -6769,13 +6772,8 @@ export default function App() {
         onAction: openUpgradeAuthView
       };
     }
-    if (!pricingStatus.account) {
-      return {
-        tone: "neutral" as const,
-        message:
-          pricingStatus.accountSyncError ??
-          "Headroom account connected. Syncing your trial and plan details..."
-      };
+    if (syncNote) {
+      return { tone: "neutral" as const, message: syncNote };
     }
     if (pricingStatus.account?.subscriptionActive) {
       return {
@@ -7989,7 +7987,7 @@ export default function App() {
             ) : null}
           </section>
 
-          {!pricingStatus?.account?.subscriptionActive ? (
+          {!pricingStatus?.account?.subscriptionActive || syncNote ? (
             <>
               <section
                 className={`upgrade-trial-callout upgrade-trial-callout--${upgradeTrialCallout.tone}`}
@@ -8002,7 +8000,7 @@ export default function App() {
                     <p className="upgrade-trial-callout__message">
                       You were invited by a friend: subscribe and you both get a free month.
                     </p>
-                  ) : pricingStatus?.authenticated ? (
+                  ) : pricingStatus?.authenticated && !pricingStatus.account?.subscriptionActive ? (
                     <ReferralCodeEntry onApplied={() => void refreshPricingStatus(true)} />
                   ) : null}
                 </div>

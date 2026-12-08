@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  accountSyncNote,
   authMethodLabel,
   cachePricingStatus,
   claudePlanLabel,
@@ -11,6 +12,7 @@ import {
   readCachedPricing,
   resolvedCodexPlanTier,
   subscriptionTierLabel,
+  withLastPaidAccount,
   writeCachedPricing,
 } from "./pricing";
 import type { HeadroomPricingStatus } from "./types";
@@ -293,5 +295,87 @@ describe("createPricingStatusOrder", () => {
     expect(order.fetch(async () => makePricingStatus())).toBeNull();
     poll.resolve(makePricingStatus());
     expect(await first).not.toBeNull();
+  });
+});
+
+describe("withLastPaidAccount", () => {
+  const paid = {
+    email: "hello@example.com",
+    trialStartedAt: null,
+    trialEndsAt: null,
+    trialActive: false,
+    subscriptionActive: true,
+    subscriptionTier: "pro" as const,
+    inviteCode: null,
+    acceptedInvitesCount: 0,
+    inviteBonusPercent: 0,
+  };
+  const failedSync = makePricingStatus({
+    authenticated: true,
+    lastAccountEmail: paid.email,
+    accountSyncError: "Headroom account connected, but your plan details are unavailable right now.",
+  });
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("shows the last paid plan when a sync fails", () => {
+    withLastPaidAccount(makePricingStatus({ authenticated: true, account: paid }));
+    expect(withLastPaidAccount(failedSync).account).toEqual(paid);
+    expect(withLastPaidAccount(failedSync).accountSyncError).toBe(failedSync.accountSyncError);
+  });
+
+  it("still names the failed sync over the plan it keeps on screen", () => {
+    withLastPaidAccount(makePricingStatus({ authenticated: true, account: paid }));
+    const blocked = withLastPaidAccount({
+      ...failedSync,
+      accountSyncError: "Could not sync your account: a proxy or firewall on this network answered instead of Headroom's server (status 403).",
+    });
+    expect(blocked.account).toEqual(paid);
+    expect(accountSyncNote(blocked)).toContain("proxy or firewall");
+    expect(accountSyncNote(makePricingStatus({ authenticated: true, account: paid }))).toBeNull();
+    expect(accountSyncNote(makePricingStatus({ authenticated: true }))).toContain("Syncing");
+    expect(accountSyncNote(makePricingStatus({ authenticated: false, accountSyncError: "x" }))).toBeNull();
+  });
+
+  it("only restores a paid plan for the account named by the failed sync", () => {
+    withLastPaidAccount(makePricingStatus({ authenticated: true, account: paid }));
+    expect(withLastPaidAccount({ ...failedSync, lastAccountEmail: "other@example.com" }).account).toBeNull();
+    expect(withLastPaidAccount({ ...failedSync, lastAccountEmail: null }).account).toBeNull();
+    expect(withLastPaidAccount({ ...failedSync, lastAccountEmail: " HELLO@example.com " }).account).toEqual(paid);
+  });
+
+  it("stops showing a cached paid plan after its reported end date", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-08T11:00:00Z"));
+    const endingPlan = { ...paid, subscriptionEndsAt: "2026-12-08T12:00:00Z" };
+    withLastPaidAccount(makePricingStatus({ authenticated: true, account: endingPlan }));
+    expect(withLastPaidAccount(failedSync).account).toEqual(endingPlan);
+
+    vi.setSystemTime(new Date(endingPlan.subscriptionEndsAt));
+    expect(withLastPaidAccount(failedSync).account).toBeNull();
+  });
+
+  it("forgets the plan once it lapses or the user signs out", () => {
+    withLastPaidAccount(makePricingStatus({ authenticated: true, account: paid }));
+    withLastPaidAccount(
+      makePricingStatus({ authenticated: true, account: { ...paid, subscriptionActive: false } })
+    );
+    expect(withLastPaidAccount(failedSync).account).toBeNull();
+
+    withLastPaidAccount(makePricingStatus({ authenticated: true, account: paid }));
+    withLastPaidAccount(makePricingStatus({ authenticated: false }));
+    expect(withLastPaidAccount(failedSync).account).toBeNull();
+  });
+
+  it("leaves a still-syncing status alone", () => {
+    withLastPaidAccount(makePricingStatus({ authenticated: true, account: paid }));
+    const syncing = makePricingStatus({ authenticated: true });
+    expect(withLastPaidAccount(syncing)).toBe(syncing);
   });
 });

@@ -6032,7 +6032,7 @@ impl ToolManager {
             if backup.exists() {
                 if live.exists() {
                     if let Err(err) = Self::retry_fs("clearing old runtime backup", || {
-                        std::fs::remove_dir_all(backup)
+                        clear_stale_runtime_backup(backup)
                     }) {
                         // RUST-A8 on 0.9.69: a stale backup refused removal
                         // on every launch, and nothing said what held it.
@@ -6164,6 +6164,7 @@ impl ToolManager {
         for backup in [&old_python, &old_venv] {
             let _ = std::fs::remove_dir_all(backup);
         }
+        sweep_parked_runtime_backups(&self.runtime.runtime_dir);
         self.prune_downloads(
             "windows-signed-runtime-",
             &format!("windows-signed-runtime-{sha}."),
@@ -16519,6 +16520,43 @@ fn sharing_violation_holders(evidence: &str) -> Option<String> {
             holders.join("; ")
         }
     })
+}
+
+const PARKED_BACKUP_MARK: &str = ".stale-";
+
+/// Removes a stale signed-runtime backup, or parks it under a unique name when
+/// a process still running from it keeps its exe undeletable (RUST-A8/FZ on
+/// 0.9.70: one held backup failed every install until VS Code closed). The
+/// rename that made it a backup worked with that process running, so moving it
+/// aside does too and frees the name for this swap.
+fn clear_stale_runtime_backup(backup: &Path) -> std::io::Result<()> {
+    let Err(err) = std::fs::remove_dir_all(backup) else {
+        return Ok(());
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis());
+    let mut parked = backup.as_os_str().to_owned();
+    parked.push(format!("{PARKED_BACKUP_MARK}{stamp}"));
+    // direct-write: park a Headroom-owned runtime backup that a running process holds.
+    std::fs::rename(backup, &parked).map_err(|_| err)
+}
+
+/// Best-effort removal of backups `clear_stale_runtime_backup` parked; one
+/// still held stays for the next install.
+fn sweep_parked_runtime_backups(runtime_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(runtime_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .contains(&format!(".signed-backup{PARKED_BACKUP_MARK}"))
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// `winproc::file_holders` where it exists; `None` elsewhere.
@@ -30449,6 +30487,84 @@ exit 0
             std::io::ErrorKind::PermissionDenied
         );
         assert_eq!(attempts.get(), 5, "bounded at ATTEMPTS");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_held_runtime_backup_is_parked_then_swept() {
+        // RUST-A8/FZ: a process running from the old runtime keeps a file in
+        // it undeletable while the dir stays renamable; a read-only subdir
+        // models that.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backup = dir.path().join("python.signed-backup");
+        let lib = backup.join("Lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("os.py"), b"").unwrap();
+        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        super::clear_stale_runtime_backup(&backup).expect("parked, not an install failure");
+        assert!(!backup.exists(), "the name is free for this swap");
+        let parked: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(parked.len(), 1);
+        super::sweep_parked_runtime_backups(dir.path());
+        assert!(parked[0].exists(), "a held one waits for the next install");
+        std::fs::set_permissions(
+            parked[0].join("Lib"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        super::sweep_parked_runtime_backups(dir.path());
+        assert!(!parked[0].exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_runtime_backup_with_a_running_exe_is_parked_then_swept() {
+        // RUST-A8/FZ as users hit it: an old interpreter still runs from the
+        // backup, so its exe will not delete. A copied cmd.exe stands in.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backup = dir.path().join("python.signed-backup");
+        std::fs::create_dir_all(&backup).unwrap();
+        let exe = backup.join("python.exe");
+        let system = std::env::var_os("SystemRoot").expect("SystemRoot");
+        std::fs::copy(Path::new(&system).join("System32").join("cmd.exe"), &exe).unwrap();
+        let mut held = crate::proc::command(&exe)
+            .args(["/c", "ping", "-n", "60", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the stand-in interpreter");
+
+        let cleared = super::clear_stale_runtime_backup(&backup);
+        let parked: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        let _ = held.kill();
+        let _ = held.wait();
+        cleared.expect("parked, not an install failure");
+        assert!(!backup.exists(), "the name is free for this swap");
+        assert_eq!(
+            parked.len(),
+            1,
+            "removal failed, so it was parked: {parked:?}"
+        );
+
+        // The image can stay mapped briefly after exit.
+        for _ in 0..40 {
+            super::sweep_parked_runtime_backups(dir.path());
+            if !parked[0].exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        panic!("parked backup survived its holder: {}", parked[0].display());
     }
 
     #[test]

@@ -11842,14 +11842,84 @@ fn auto_pause_notification_body(startup_error: Option<&str>) -> String {
     }
 }
 
+/// A backend whose upstream pool is wedged still answers /readyz, but fails
+/// every request with a PoolTimeout until it restarts (user 6153 on
+/// 2026-12-07: 147 of 148 Codex requests, all day). One desktop never has the
+/// pool's 500 connections in use at once, so a few pool timeouts close
+/// together mean a wedge, and a restart is the fix a user would make.
+struct PoolWedgeWatch {
+    count: u64,
+    last_three: [Option<std::time::Instant>; Self::STRIKES],
+    last_restart: Option<std::time::Instant>,
+}
+
+impl PoolWedgeWatch {
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+    const STRIKES: usize = 3;
+    const MIN_RESTART_GAP: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+    fn new(count: u64) -> Self {
+        Self {
+            count,
+            last_three: [None; Self::STRIKES],
+            last_restart: None,
+        }
+    }
+
+    /// Fed the running pool-timeout count each tick; true when the backend
+    /// should be restarted now.
+    fn should_restart(&mut self, count: u64, now: std::time::Instant) -> bool {
+        // A rolling window counts strikes on both sides of any poll boundary.
+        // We only need the third newest observation to decide.
+        let new_strikes = count.saturating_sub(self.count).min(Self::STRIKES as u64) as usize;
+        self.count = count;
+        self.last_three.rotate_left(new_strikes);
+        self.last_three[Self::STRIKES - new_strikes..].fill(Some(now));
+        let wedged = self.last_three[0].is_some_and(|at| now.duration_since(at) < Self::WINDOW);
+        let rested = self
+            .last_restart
+            .is_none_or(|at| now.duration_since(at) >= Self::MIN_RESTART_GAP);
+        wedged && rested
+    }
+
+    fn restarted(&mut self, now: std::time::Instant) {
+        self.last_restart = Some(now);
+        self.last_three.fill(None);
+    }
+
+    fn reset_strikes(&mut self, count: u64) {
+        self.count = count;
+        self.last_three.fill(None);
+    }
+}
+
+fn restart_pool_wedge(
+    state: &AppState,
+    observed_pid: Option<u32>,
+    pool_wedge: &mut PoolWedgeWatch,
+) -> bool {
+    if !state.stop_headroom_for_pool_wedge(observed_pid) {
+        return false;
+    }
+    pool_wedge.restarted(std::time::Instant::now());
+    // warn -> Sentry: one event per restart says how often this fires.
+    log::warn!(
+        "watchdog: stopped backend with a wedged upstream pool (PoolTimeout); starting replacement"
+    );
+    // Re-read the live pause and pricing gates in the normal start path,
+    // since either can change during the stop.
+    if let Err(err) = state.ensure_headroom_running() {
+        log::info!("watchdog: restart after pool wedge failed: {err:#}");
+    }
+    true
+}
+
 /// Every 5s, check whether the Python proxy is actually reachable while the
 /// app thinks the runtime should be up. If it isn't, try to restart via
 /// `ensure_headroom_running`. After 3 consecutive failures (~15s down) we
 /// give up: pause the runtime, flip `proxy_bypass=true` so the Rust intercept
 /// passes traffic straight through to api.anthropic.com, and notify the user.
-/// The user's `~/.claude/settings.json` env, hook, and shell blocks stay
-/// intact — `start_headroom` clears bypass and brings Python back up without
-/// needing to re-install anything on disk.
+/// The user's client settings stay wired so Resume can bring Python back up.
 fn spawn_proxy_watchdog(app: AppHandle) {
     const POLL: std::time::Duration = std::time::Duration::from_secs(5);
     const MAX_CONSECUTIVE_FAILURES: u32 = 3;
@@ -11902,6 +11972,8 @@ fn spawn_proxy_watchdog(app: AppHandle) {
         // The proxy's stdout/stderr logs were capped only at spawn, and a proxy
         // runs for days or weeks. Checked every ~5 minutes of ticks.
         let mut ticks_since_log_cap: u32 = 0;
+        let mut pool_wedge = PoolWedgeWatch::new(proxy_intercept::pool_timeout_count());
+        let mut last_backend_pid = None;
 
         loop {
             std::thread::sleep(POLL);
@@ -11923,6 +11995,13 @@ fn spawn_proxy_watchdog(app: AppHandle) {
 
             let state: tauri::State<'_, AppState> = app.state();
             let runtime = state.runtime_status();
+            let pool_timeout_count = proxy_intercept::pool_timeout_count();
+            let backend_changed = last_backend_pid
+                .replace(runtime.headroom_pid)
+                .is_some_and(|pid| pid != runtime.headroom_pid);
+            if just_resumed || backend_changed {
+                pool_wedge.reset_strikes(pool_timeout_count);
+            }
 
             // Self-heal: if a previous give-up auto-paused the runtime, keep
             // trying to bring it back on a backoff instead of staying dead
@@ -11932,6 +12011,7 @@ fn spawn_proxy_watchdog(app: AppHandle) {
             // it either observes the proxy recover or re-gives-up, which
             // reschedules the next retry with a longer backoff.
             if runtime.auto_paused {
+                pool_wedge.reset_strikes(pool_timeout_count);
                 // Not mid-upgrade: its stop_headroom would kill the proxy boot
                 // validation is waiting on and roll back a good upgrade ("Retry
                 // update" from the auto-paused state is exactly this). The
@@ -12004,6 +12084,7 @@ fn spawn_proxy_watchdog(app: AppHandle) {
                 bypass_active,
             );
             if !should_be_up {
+                pool_wedge.reset_strikes(pool_timeout_count);
                 // The failed start (or the launch) that found the base gone
                 // started one re-download; if that one failed (offline, a
                 // login launch before the network is up) nothing retried
@@ -12039,6 +12120,8 @@ fn spawn_proxy_watchdog(app: AppHandle) {
                 continue;
             }
 
+            let pool_wedged =
+                pool_wedge.should_restart(pool_timeout_count, std::time::Instant::now());
             if runtime.proxy_reachable {
                 consecutive_failures = 0;
                 hung_kill_attempted = false;
@@ -12055,6 +12138,10 @@ fn spawn_proxy_watchdog(app: AppHandle) {
                 // End of "down episode" — re-arm Sentry capture so a future
                 // crash fires a fresh event.
                 WATCHDOG_DOWN_CAPTURED.store(false, Ordering::Release);
+                if pool_wedged && restart_pool_wedge(&state, runtime.headroom_pid, &mut pool_wedge)
+                {
+                    continue;
+                }
                 if !kompress_prefetch_spawned {
                     kompress_prefetch_spawned = true;
                     let app_clone = app.clone();
@@ -12096,11 +12183,21 @@ fn spawn_proxy_watchdog(app: AppHandle) {
             // forwards nothing to an unselected port and no strike is ever
             // counted, so adopt it here; ensure_headroom_running vets argv
             // before selecting.
-            if !crate::backend_port::selected()
-                && (tolerant_outcome == "ok" || readyz_failure_is_upstream_only(&tolerant_outcome))
-            {
-                if let Err(err) = state.ensure_headroom_running() {
-                    log::info!("watchdog: adopting unselected backend failed: {err:#}");
+            // /readyz's upstream HEAD can also exhaust the same pool as
+            // client requests. An upstream-only 503 still allows pool
+            // recovery when the intercept has separately seen strikes.
+            let upstream_only = readyz_failure_is_upstream_only(&tolerant_outcome);
+            if tolerant_outcome == "ok" || upstream_only {
+                if !crate::backend_port::selected() {
+                    if let Err(err) = state.ensure_headroom_running() {
+                        log::info!("watchdog: adopting unselected backend failed: {err:#}");
+                    }
+                } else if pool_wedged
+                    && restart_pool_wedge(&state, runtime.headroom_pid, &mut pool_wedge)
+                {
+                    consecutive_failures = 0;
+                    hung_kill_attempted = false;
+                    continue;
                 }
             }
             if tolerant_outcome == "ok" {
@@ -12114,7 +12211,7 @@ fn spawn_proxy_watchdog(app: AppHandle) {
             // process itself is alive and healthy — only the cached upstream
             // probe is down (network blip / sleep-wake). /readyz is a readiness
             // signal, not a liveness one; don't count it as the process dying.
-            if readyz_failure_is_upstream_only(&tolerant_outcome) {
+            if upstream_only {
                 log::info!(
                     "watchdog: backend /readyz 503 with only upstream unhealthy (transient connectivity); not counting failure"
                 );
@@ -17639,6 +17736,76 @@ Some unrelated content.
             assert_eq!(calls, 1);
             assert_eq!(outcome, first);
         }
+    }
+
+    #[test]
+    fn pool_wedge_restarts_on_close_strikes_and_rests_between_restarts() {
+        let t0 = std::time::Instant::now();
+        let min = |m: u64| t0 + std::time::Duration::from_secs(m * 60);
+        let mut watch = super::PoolWedgeWatch::new(5);
+        assert!(
+            !watch.should_restart(7, min(1)),
+            "two strikes are not a wedge"
+        );
+        assert!(
+            !watch.should_restart(7, min(11)),
+            "strikes spread past the window age out"
+        );
+        assert!(
+            watch.should_restart(10, min(12)),
+            "three in a window restart"
+        );
+        watch.restarted(min(12));
+        assert!(
+            !watch.should_restart(20, min(20)),
+            "a wedge right after a restart waits out the gap"
+        );
+        assert!(
+            !watch.should_restart(20, min(43)),
+            "strikes held back by the gap are stale once the pool recovers"
+        );
+        assert!(watch.should_restart(23, min(44)));
+    }
+
+    #[test]
+    fn pool_wedge_counts_close_strikes_across_the_watchdogs_startup_window() {
+        let t0 = std::time::Instant::now();
+        let min = |m: u64| t0 + std::time::Duration::from_secs(m * 60);
+        let mut watch = super::PoolWedgeWatch::new(0);
+        assert!(!watch.should_restart(2, min(9)));
+        assert!(watch.should_restart(3, min(10)));
+    }
+
+    #[test]
+    fn pool_wedge_recovery_preserves_a_pause_or_gate_changed_during_the_stop() {
+        let (_, recovery) = include_str!("lib.rs")
+            .split_once("fn restart_pool_wedge(")
+            .expect("pool wedge recovery present");
+        let (recovery, _) = recovery
+            .split_once("fn spawn_proxy_watchdog(")
+            .expect("end of pool wedge recovery");
+        assert!(recovery.contains("state.stop_headroom_for_pool_wedge(observed_pid)"));
+        assert!(recovery.contains("state.ensure_headroom_running()"));
+        assert!(!recovery.contains("state.resume_runtime()"));
+    }
+
+    #[test]
+    fn pool_wedge_recovery_can_run_when_readyz_reports_only_upstream_unhealthy() {
+        let (_, watchdog) = include_str!("lib.rs")
+            .split_once("fn spawn_proxy_watchdog(")
+            .expect("watchdog present");
+        let (_, reprobe) = watchdog
+            .split_once("let tolerant_outcome =")
+            .expect("direct readiness probe present");
+        let (reprobe, _) = reprobe
+            .split_once("if tolerant_outcome == \"ok\" {")
+            .expect("end of common re-probe handling");
+        assert!(reprobe.contains("if tolerant_outcome == \"ok\" || upstream_only"));
+        assert!(reprobe.contains("readyz_failure_is_upstream_only(&tolerant_outcome)"));
+        assert!(reprobe.contains("else if pool_wedged"));
+        assert!(
+            reprobe.contains("restart_pool_wedge(&state, runtime.headroom_pid, &mut pool_wedge)")
+        );
     }
 
     #[test]
