@@ -149,15 +149,23 @@ export const LAST_PAID_ACCOUNT_KEY = "headroom.lastPaidAccount";
 export function withLastPaidAccount(status: HeadroomPricingStatus): HeadroomPricingStatus {
   try {
     if (status.account || !status.authenticated) {
-      if (status.account?.subscriptionActive) {
+      if (status.authenticated && status.account?.subscriptionActive) {
         localStorage.setItem(LAST_PAID_ACCOUNT_KEY, JSON.stringify(status.account));
       } else {
         localStorage.removeItem(LAST_PAID_ACCOUNT_KEY);
       }
       return status;
     }
-    const cached = status.accountSyncError ? localStorage.getItem(LAST_PAID_ACCOUNT_KEY) : null;
-    return cached ? { ...status, account: JSON.parse(cached) } : status;
+    const email = status.lastAccountEmail?.trim().toLowerCase();
+    if (!status.accountSyncError || !email) {
+      return status;
+    }
+    const cached = localStorage.getItem(LAST_PAID_ACCOUNT_KEY);
+    const account: HeadroomPricingStatus["account"] = cached ? JSON.parse(cached) : null;
+    if (account?.subscriptionActive === true && account.email.trim().toLowerCase() === email) {
+      return { ...status, account };
+    }
+    return status;
   } catch {
     return status;
   }

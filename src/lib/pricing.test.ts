@@ -311,6 +311,7 @@ describe("withLastPaidAccount", () => {
   };
   const failedSync = makePricingStatus({
     authenticated: true,
+    lastAccountEmail: paid.email,
     accountSyncError: "Headroom account connected, but your plan details are unavailable right now.",
   });
 
@@ -322,6 +323,13 @@ describe("withLastPaidAccount", () => {
     withLastPaidAccount(makePricingStatus({ authenticated: true, account: paid }));
     expect(withLastPaidAccount(failedSync).account).toEqual(paid);
     expect(withLastPaidAccount(failedSync).accountSyncError).toBe(failedSync.accountSyncError);
+  });
+
+  it("only restores a paid plan for the account named by the failed sync", () => {
+    withLastPaidAccount(makePricingStatus({ authenticated: true, account: paid }));
+    expect(withLastPaidAccount({ ...failedSync, lastAccountEmail: "other@example.com" }).account).toBeNull();
+    expect(withLastPaidAccount({ ...failedSync, lastAccountEmail: null }).account).toBeNull();
+    expect(withLastPaidAccount({ ...failedSync, lastAccountEmail: " HELLO@example.com " }).account).toEqual(paid);
   });
 
   it("forgets the plan once it lapses or the user signs out", () => {
