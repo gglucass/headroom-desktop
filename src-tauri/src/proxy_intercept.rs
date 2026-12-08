@@ -3485,19 +3485,43 @@ fn with_unreachable_cause(kind: String) -> String {
         .join(".headroom")
         .join("logs")
         .join(format!("proxy-{}.log", crate::backend_port::get()));
+    // Serialize the tail read with the observation so concurrently handled
+    // responses cannot report the same lines back in a different order.
+    let mut timeouts = POOL_TIMEOUTS.lock();
     let from = std::fs::metadata(&log).map_or(0, |m| m.len().saturating_sub(64 * 1024));
-    let cause = crate::log_text_since(&log, from)
-        .as_deref()
-        .map_or("unlogged", unreachable_cause);
-    if cause == "pool_timeout" {
-        POOL_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
-    }
+    let tail = crate::log_text_since(&log, from);
+    let cause = timeouts.observe(tail.as_deref().unwrap_or_default());
     format!("{kind}:{cause}")
 }
 
-/// Backend 502s whose cause was the wheel's own pool running dry, for the
-/// watchdog's `PoolWedgeWatch`.
-pub(crate) static POOL_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static POOL_TIMEOUTS: parking_lot::Mutex<PoolTimeoutLog> = parking_lot::Mutex::new(PoolTimeoutLog {
+    last_line: None,
+    count: 0,
+});
+
+pub(crate) fn pool_timeout_count() -> u64 {
+    POOL_TIMEOUTS.lock().count
+}
+
+struct PoolTimeoutLog {
+    last_line: Option<String>,
+    count: u64,
+}
+
+impl PoolTimeoutLog {
+    fn observe(&mut self, tail: &str) -> &'static str {
+        let Some((line, cause)) = latest_unreachable_cause(tail) else {
+            return "unlogged";
+        };
+        // The newest line can belong to another request. A single logged
+        // timeout must not earn a watchdog strike for every 502 that sees it.
+        if cause == "pool_timeout" && self.last_line.as_deref() != Some(line) {
+            self.last_line = Some(line.to_owned());
+            self.count += 1;
+        }
+        cause
+    }
+}
 
 /// The cause on the newest connect-failure line of a wheel log tail: the
 /// streaming and passthrough handlers' and the buffered path's `Request
@@ -3506,7 +3530,7 @@ pub(crate) static POOL_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 /// its colon, a pool or connect timeout this cannot tell apart ("timeout").
 /// shortcut: the newest line can be a concurrent request's; fine for a
 /// per-day tally, read the log itself before acting on a single failure.
-fn unreachable_cause(log_tail: &str) -> &'static str {
+fn latest_unreachable_cause(log_tail: &str) -> Option<(&str, &'static str)> {
     const LINES: &[&str] = &[
         "Connection error to upstream API",
         "failed before upstream response",
@@ -3524,14 +3548,11 @@ fn unreachable_cause(log_tail: &str) -> &'static str {
         ("reset", "reset"),
         ("forcibly closed", "reset"),
     ];
-    let Some(line) = log_tail
+    let line = log_tail
         .lines()
         .rev()
-        .find(|line| LINES.iter().any(|marker| line.contains(marker)))
-    else {
-        return "unlogged";
-    };
-    CAUSES
+        .find(|line| LINES.iter().any(|marker| line.contains(marker)))?;
+    let cause = CAUSES
         .iter()
         .find(|(needle, _)| line.contains(needle))
         .map_or_else(
@@ -3543,7 +3564,8 @@ fn unreachable_cause(log_tail: &str) -> &'static str {
                 }
             },
             |(_, cause)| cause,
-        )
+        );
+    Some((line, cause))
 }
 
 /// Bound on the error-body slice we peek for a Sentry report (and forward).
@@ -5899,7 +5921,7 @@ mod tests {
         response_content_type, sanitize_stale_tool_references, should_report_throttled,
         should_report_upstream_error, stamp_client_header, stamp_codex_client_header,
         stamp_headroom_bypass_header, stamp_request_header, strip_request_header,
-        take_plugin_route, unreachable_cause, verdict_permits_reuse, verdict_unwires_clients,
+        take_plugin_route, verdict_permits_reuse, verdict_unwires_clients,
         with_unreachable_cause, BypassFlag, CodexTerminalReader, HeldPortVerdict,
         ParsedRequestHead, PortProbe, ResponseSniffer, SharedToken,
         FIRST_OPTIMIZED_REQUEST_REPORTED,
@@ -8554,6 +8576,9 @@ mod tests {
     /// Line shapes from wheel 0.41.0's streaming, passthrough and buffered paths.
     #[test]
     fn unreachable_cause_names_what_the_backend_logged_last() {
+        let unreachable_cause = |tail: &str| {
+            super::latest_unreachable_cause(tail).map_or("unlogged", |(_, cause)| cause)
+        };
         let line = |text: &str| format!("2026-10-29 10:28:40,123 - headroom.proxy - {text}\n");
         let pool = line("ERROR - [hr_1] Connection error to upstream API: PoolTimeout('')");
         let retry = line("WARNING - [hr_1] Connection error to upstream API (attempt 1/3): ConnectTimeout(''); retrying in 900ms");
@@ -8584,6 +8609,23 @@ mod tests {
             with_unreachable_cause("502:provider".into()),
             "502:provider"
         );
+    }
+
+    #[test]
+    fn pool_timeout_log_does_not_count_one_line_for_multiple_responses() {
+        let mut timeouts = super::PoolTimeoutLog {
+            last_line: None,
+            count: 0,
+        };
+        let first = "2026-12-08 10:28:40,123 - headroom.proxy - ERROR - [hr_1] Request failed: PoolTimeout";
+        assert_eq!(timeouts.observe(first), "pool_timeout");
+        assert_eq!(timeouts.observe(""), "unlogged");
+        assert_eq!(timeouts.observe(first), "pool_timeout");
+        assert_eq!(timeouts.observe(first), "pool_timeout");
+        assert_eq!(timeouts.count, 1);
+        let next = "2026-12-08 10:29:00,123 - headroom.proxy - ERROR - [hr_5] Request failed: PoolTimeout";
+        assert_eq!(timeouts.observe(next), "pool_timeout");
+        assert_eq!(timeouts.count, 2);
     }
 
     #[test]

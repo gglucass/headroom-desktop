@@ -11949,7 +11949,7 @@ fn spawn_proxy_watchdog(app: AppHandle) {
         // runs for days or weeks. Checked every ~5 minutes of ticks.
         let mut ticks_since_log_cap: u32 = 0;
         let mut pool_wedge = PoolWedgeWatch::new(
-            proxy_intercept::POOL_TIMEOUTS.load(Ordering::Relaxed),
+            proxy_intercept::pool_timeout_count(),
             std::time::Instant::now(),
         );
 
@@ -12106,7 +12106,7 @@ fn spawn_proxy_watchdog(app: AppHandle) {
                 // crash fires a fresh event.
                 WATCHDOG_DOWN_CAPTURED.store(false, Ordering::Release);
                 if pool_wedge.should_restart(
-                    proxy_intercept::POOL_TIMEOUTS.load(Ordering::Relaxed),
+                    proxy_intercept::pool_timeout_count(),
                     std::time::Instant::now(),
                 ) {
                     // warn -> Sentry: one event per restart says how often
