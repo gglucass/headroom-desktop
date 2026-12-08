@@ -174,6 +174,20 @@ export function withLastPaidAccount(status: HeadroomPricingStatus): HeadroomPric
   }
 }
 
+/// The plan view's note while the account is not synced: the sync error, or
+/// "Syncing" before the first answer. Shown over a plan `withLastPaidAccount`
+/// kept on screen too (Rust never sends an account with a sync error), so a
+/// paying user behind a blocking proxy still hears that their network answered.
+export function accountSyncNote(status: HeadroomPricingStatus): string | null {
+  if (!status.authenticated) {
+    return null;
+  }
+  if (status.accountSyncError) {
+    return status.accountSyncError;
+  }
+  return status.account ? null : "Headroom account connected. Syncing your trial and plan details...";
+}
+
 /// Orders one window's pricing-status writes so a slow fetch cannot overwrite
 /// a newer status. Every write (sign-in, sign-out, plan change, reactivation,
 /// a status pushed with `pricing-refreshed`) bumps a counter, and a fetch lands

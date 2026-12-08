@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  accountSyncNote,
   authMethodLabel,
   cachePricingStatus,
   claudePlanLabel,
@@ -327,6 +328,19 @@ describe("withLastPaidAccount", () => {
     withLastPaidAccount(makePricingStatus({ authenticated: true, account: paid }));
     expect(withLastPaidAccount(failedSync).account).toEqual(paid);
     expect(withLastPaidAccount(failedSync).accountSyncError).toBe(failedSync.accountSyncError);
+  });
+
+  it("still names the failed sync over the plan it keeps on screen", () => {
+    withLastPaidAccount(makePricingStatus({ authenticated: true, account: paid }));
+    const blocked = withLastPaidAccount({
+      ...failedSync,
+      accountSyncError: "Could not sync your account: a proxy or firewall on this network answered instead of Headroom's server (status 403).",
+    });
+    expect(blocked.account).toEqual(paid);
+    expect(accountSyncNote(blocked)).toContain("proxy or firewall");
+    expect(accountSyncNote(makePricingStatus({ authenticated: true, account: paid }))).toBeNull();
+    expect(accountSyncNote(makePricingStatus({ authenticated: true }))).toContain("Syncing");
+    expect(accountSyncNote(makePricingStatus({ authenticated: false, accountSyncError: "x" }))).toBeNull();
   });
 
   it("only restores a paid plan for the account named by the failed sync", () => {
