@@ -11887,12 +11887,17 @@ impl PoolWedgeWatch {
         let rested = self
             .last_restart
             .is_none_or(|at| now.duration_since(at) >= Self::MIN_RESTART_GAP);
-        if !wedged || !rested {
-            return false;
-        }
+        wedged && rested
+    }
+
+    fn restarted(&mut self, now: std::time::Instant) {
         self.last_restart = Some(now);
         self.last_three.fill(None);
-        true
+    }
+
+    fn reset_strikes(&mut self, count: u64) {
+        self.count = count;
+        self.last_three.fill(None);
     }
 }
 
@@ -11949,6 +11954,7 @@ fn spawn_proxy_watchdog(app: AppHandle) {
         // runs for days or weeks. Checked every ~5 minutes of ticks.
         let mut ticks_since_log_cap: u32 = 0;
         let mut pool_wedge = PoolWedgeWatch::new(proxy_intercept::pool_timeout_count());
+        let mut last_backend_pid = None;
 
         loop {
             std::thread::sleep(POLL);
@@ -11970,6 +11976,13 @@ fn spawn_proxy_watchdog(app: AppHandle) {
 
             let state: tauri::State<'_, AppState> = app.state();
             let runtime = state.runtime_status();
+            let pool_timeout_count = proxy_intercept::pool_timeout_count();
+            let backend_changed = last_backend_pid
+                .replace(runtime.headroom_pid)
+                .is_some_and(|pid| pid != runtime.headroom_pid);
+            if just_resumed || backend_changed {
+                pool_wedge.reset_strikes(pool_timeout_count);
+            }
 
             // Self-heal: if a previous give-up auto-paused the runtime, keep
             // trying to bring it back on a backoff instead of staying dead
@@ -11979,6 +11992,7 @@ fn spawn_proxy_watchdog(app: AppHandle) {
             // it either observes the proxy recover or re-gives-up, which
             // reschedules the next retry with a longer backoff.
             if runtime.auto_paused {
+                pool_wedge.reset_strikes(pool_timeout_count);
                 // Not mid-upgrade: its stop_headroom would kill the proxy boot
                 // validation is waiting on and roll back a good upgrade ("Retry
                 // update" from the auto-paused state is exactly this). The
@@ -12051,6 +12065,7 @@ fn spawn_proxy_watchdog(app: AppHandle) {
                 bypass_active,
             );
             if !should_be_up {
+                pool_wedge.reset_strikes(pool_timeout_count);
                 // The failed start (or the launch) that found the base gone
                 // started one re-download; if that one failed (offline, a
                 // login launch before the network is up) nothing retried
@@ -12102,17 +12117,18 @@ fn spawn_proxy_watchdog(app: AppHandle) {
                 // End of "down episode" — re-arm Sentry capture so a future
                 // crash fires a fresh event.
                 WATCHDOG_DOWN_CAPTURED.store(false, Ordering::Release);
-                if pool_wedge.should_restart(
-                    proxy_intercept::pool_timeout_count(),
-                    std::time::Instant::now(),
-                ) {
+                if pool_wedge.should_restart(pool_timeout_count, std::time::Instant::now())
+                    && state.stop_headroom_for_pool_wedge(runtime.headroom_pid)
+                {
+                    pool_wedge.restarted(std::time::Instant::now());
                     // warn -> Sentry: one event per restart says how often
                     // this fires across the fleet.
                     log::warn!(
-                        "watchdog: backend upstream pool wedged (PoolTimeout); restarting backend"
+                        "watchdog: stopped backend with a wedged upstream pool (PoolTimeout); starting replacement"
                     );
-                    state.stop_headroom();
-                    if let Err(err) = state.resume_runtime() {
+                    // Re-read the live pause and pricing gates in the normal
+                    // start path, since either can change during the stop.
+                    if let Err(err) = state.ensure_headroom_running() {
                         log::info!("watchdog: restart after pool wedge failed: {err:#}");
                     }
                     continue;
@@ -17720,6 +17736,7 @@ Some unrelated content.
             watch.should_restart(10, min(12)),
             "three in a window restart"
         );
+        watch.restarted(min(12));
         assert!(
             !watch.should_restart(20, min(20)),
             "a wedge right after a restart waits out the gap"
@@ -17738,6 +17755,22 @@ Some unrelated content.
         let mut watch = super::PoolWedgeWatch::new(0);
         assert!(!watch.should_restart(2, min(9)));
         assert!(watch.should_restart(3, min(10)));
+    }
+
+    #[test]
+    fn pool_wedge_recovery_preserves_a_pause_or_gate_changed_during_the_stop() {
+        let (_, watchdog) = include_str!("lib.rs")
+            .split_once("fn spawn_proxy_watchdog(")
+            .expect("watchdog present");
+        let (_, recovery) = watchdog
+            .split_once("if pool_wedge.should_restart(")
+            .expect("pool wedge recovery present");
+        let (recovery, _) = recovery
+            .split_once("if !kompress_prefetch_spawned")
+            .expect("end of pool wedge recovery");
+        assert!(recovery.contains("state.stop_headroom_for_pool_wedge(runtime.headroom_pid)"));
+        assert!(recovery.contains("state.ensure_headroom_running()"));
+        assert!(!recovery.contains("state.resume_runtime()"));
     }
 
     #[test]

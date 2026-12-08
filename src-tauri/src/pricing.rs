@@ -5577,10 +5577,7 @@ mod tests {
             route_around_cloudflare(prod, minute),
             DIRECT_ACCOUNT_API_BASE_URL
         );
-        assert_eq!(
-            route_around_cloudflare(prod, Some(DIRECT_API_STICKY)),
-            prod
-        );
+        assert_eq!(route_around_cloudflare(prod, Some(DIRECT_API_STICKY)), prod);
         let local = "http://127.0.0.1:3000/api/v1";
         assert_eq!(route_around_cloudflare(local, minute), local);
     }

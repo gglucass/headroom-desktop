@@ -3485,39 +3485,45 @@ fn with_unreachable_cause(kind: String) -> String {
         .join(".headroom")
         .join("logs")
         .join(format!("proxy-{}.log", crate::backend_port::get()));
-    // Serialize the tail read with the observation so concurrently handled
-    // responses cannot report the same lines back in a different order.
-    let mut timeouts = POOL_TIMEOUTS.lock();
-    let from = std::fs::metadata(&log).map_or(0, |m| m.len().saturating_sub(64 * 1024));
-    let tail = crate::log_text_since(&log, from);
-    let cause = timeouts.observe(tail.as_deref().unwrap_or_default());
+    let cause = POOL_TIMEOUTS.observe(|| {
+        let from = std::fs::metadata(&log).map_or(0, |m| m.len().saturating_sub(64 * 1024));
+        crate::log_text_since(&log, from)
+    });
     format!("{kind}:{cause}")
 }
 
-static POOL_TIMEOUTS: parking_lot::Mutex<PoolTimeoutLog> = parking_lot::Mutex::new(PoolTimeoutLog {
-    last_line: None,
-    count: 0,
-});
+static POOL_TIMEOUTS: PoolTimeoutLog = PoolTimeoutLog::new();
 
 pub(crate) fn pool_timeout_count() -> u64 {
-    POOL_TIMEOUTS.lock().count
+    POOL_TIMEOUTS.count.load(Ordering::Relaxed)
 }
 
 struct PoolTimeoutLog {
-    last_line: Option<String>,
-    count: u64,
+    last_line: parking_lot::Mutex<Option<String>>,
+    count: AtomicU64,
 }
 
 impl PoolTimeoutLog {
-    fn observe(&mut self, tail: &str) -> &'static str {
-        let Some((line, cause)) = latest_unreachable_cause(tail) else {
+    const fn new() -> Self {
+        Self {
+            last_line: parking_lot::Mutex::new(None),
+            count: AtomicU64::new(0),
+        }
+    }
+
+    fn observe(&self, read_tail: impl FnOnce() -> Option<String>) -> &'static str {
+        // Keep the tail read in order with the previous observation. The
+        // watchdog reads the count independently of this disk I/O.
+        let mut last_line = self.last_line.lock();
+        let tail = read_tail();
+        let Some((line, cause)) = tail.as_deref().and_then(latest_unreachable_cause) else {
             return "unlogged";
         };
         // The newest line can belong to another request. A single logged
         // timeout must not earn a watchdog strike for every 502 that sees it.
-        if cause == "pool_timeout" && self.last_line.as_deref() != Some(line) {
-            self.last_line = Some(line.to_owned());
-            self.count += 1;
+        if cause == "pool_timeout" && last_line.as_deref() != Some(line) {
+            *last_line = Some(line.to_owned());
+            self.count.fetch_add(1, Ordering::Relaxed);
         }
         cause
     }
@@ -5921,10 +5927,9 @@ mod tests {
         response_content_type, sanitize_stale_tool_references, should_report_throttled,
         should_report_upstream_error, stamp_client_header, stamp_codex_client_header,
         stamp_headroom_bypass_header, stamp_request_header, strip_request_header,
-        take_plugin_route, verdict_permits_reuse, verdict_unwires_clients,
-        with_unreachable_cause, BypassFlag, CodexTerminalReader, HeldPortVerdict,
-        ParsedRequestHead, PortProbe, ResponseSniffer, SharedToken,
-        FIRST_OPTIMIZED_REQUEST_REPORTED,
+        take_plugin_route, verdict_permits_reuse, verdict_unwires_clients, with_unreachable_cause,
+        BypassFlag, CodexTerminalReader, HeldPortVerdict, ParsedRequestHead, PortProbe,
+        ResponseSniffer, SharedToken, FIRST_OPTIMIZED_REQUEST_REPORTED,
     };
     use crate::backend_port;
     use crate::bearer::BearerToken;
@@ -8613,19 +8618,18 @@ mod tests {
 
     #[test]
     fn pool_timeout_log_does_not_count_one_line_for_multiple_responses() {
-        let mut timeouts = super::PoolTimeoutLog {
-            last_line: None,
-            count: 0,
-        };
-        let first = "2026-12-08 10:28:40,123 - headroom.proxy - ERROR - [hr_1] Request failed: PoolTimeout";
-        assert_eq!(timeouts.observe(first), "pool_timeout");
-        assert_eq!(timeouts.observe(""), "unlogged");
-        assert_eq!(timeouts.observe(first), "pool_timeout");
-        assert_eq!(timeouts.observe(first), "pool_timeout");
-        assert_eq!(timeouts.count, 1);
-        let next = "2026-12-08 10:29:00,123 - headroom.proxy - ERROR - [hr_5] Request failed: PoolTimeout";
-        assert_eq!(timeouts.observe(next), "pool_timeout");
-        assert_eq!(timeouts.count, 2);
+        let timeouts = super::PoolTimeoutLog::new();
+        let first =
+            "2026-12-08 10:28:40,123 - headroom.proxy - ERROR - [hr_1] Request failed: PoolTimeout";
+        assert_eq!(timeouts.observe(|| Some(first.into())), "pool_timeout");
+        assert_eq!(timeouts.observe(|| None), "unlogged");
+        assert_eq!(timeouts.observe(|| Some(first.into())), "pool_timeout");
+        assert_eq!(timeouts.observe(|| Some(first.into())), "pool_timeout");
+        assert_eq!(timeouts.count.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let next =
+            "2026-12-08 10:29:00,123 - headroom.proxy - ERROR - [hr_5] Request failed: PoolTimeout";
+        assert_eq!(timeouts.observe(|| Some(next.into())), "pool_timeout");
+        assert_eq!(timeouts.count.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     #[test]
