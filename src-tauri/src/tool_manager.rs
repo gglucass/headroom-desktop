@@ -30522,6 +30522,51 @@ exit 0
         assert!(!parked[0].exists());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_runtime_backup_with_a_running_exe_is_parked_then_swept() {
+        // RUST-A8/FZ as users hit it: an old interpreter still runs from the
+        // backup, so its exe will not delete. A copied cmd.exe stands in.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backup = dir.path().join("python.signed-backup");
+        std::fs::create_dir_all(&backup).unwrap();
+        let exe = backup.join("python.exe");
+        let system = std::env::var_os("SystemRoot").expect("SystemRoot");
+        std::fs::copy(Path::new(&system).join("System32").join("cmd.exe"), &exe).unwrap();
+        let mut held = crate::proc::command(&exe)
+            .args(["/c", "ping", "-n", "60", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the stand-in interpreter");
+
+        let cleared = super::clear_stale_runtime_backup(&backup);
+        let parked: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        let _ = held.kill();
+        let _ = held.wait();
+        cleared.expect("parked, not an install failure");
+        assert!(!backup.exists(), "the name is free for this swap");
+        assert_eq!(
+            parked.len(),
+            1,
+            "removal failed, so it was parked: {parked:?}"
+        );
+
+        // The image can stay mapped briefly after exit.
+        for _ in 0..40 {
+            super::sweep_parked_runtime_backups(dir.path());
+            if !parked[0].exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        panic!("parked backup survived its holder: {}", parked[0].display());
+    }
+
     #[test]
     fn copy_tree_interpreter_last_publishes_the_whole_runtime() {
         // RUST-A8: the copy fallback for a denied rename must land the same
