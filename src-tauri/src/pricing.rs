@@ -4567,10 +4567,7 @@ fn api_base_url() -> String {
     #[cfg(not(debug_assertions))]
     let runtime_env: Option<String> = None;
 
-    let base =
-        resolve_account_api_base_url(runtime_env, option_env!("HEADROOM_ACCOUNT_API_BASE_URL"));
-    let unreachable_at = *CLOUDFLARE_UNREACHABLE_AT.lock();
-    route_around_cloudflare(base, unreachable_at.map(|at| at.elapsed()))
+    resolve_account_api_base_url(runtime_env, option_env!("HEADROOM_ACCOUNT_API_BASE_URL"))
 }
 
 /// The same app as the production base, straight to Railway's edge with no
@@ -4587,11 +4584,11 @@ const DIRECT_API_STICKY: std::time::Duration = std::time::Duration::from_secs(30
 static CLOUDFLARE_UNREACHABLE_AT: parking_lot::Mutex<Option<std::time::Instant>> =
     parking_lot::Mutex::new(None);
 
-fn route_around_cloudflare(base: String, since_unreachable: Option<std::time::Duration>) -> String {
+fn route_around_cloudflare(base: &str, since_unreachable: Option<std::time::Duration>) -> &str {
     if base == PRODUCTION_ACCOUNT_API_BASE_URL
         && since_unreachable.is_some_and(|elapsed| elapsed < DIRECT_API_STICKY)
     {
-        DIRECT_ACCOUNT_API_BASE_URL.to_string()
+        DIRECT_ACCOUNT_API_BASE_URL
     } else {
         base
     }
@@ -4618,11 +4615,14 @@ impl SendToApi for reqwest::blocking::RequestBuilder {
 }
 
 fn join_url(base: &str, path: &str) -> String {
-    format!(
-        "{}/{}",
+    // Choose the route for each attempt, including retries and queued beacons
+    // that captured their configured base before the primary failed.
+    let unreachable_at = *CLOUDFLARE_UNREACHABLE_AT.lock();
+    let base = route_around_cloudflare(
         base.trim_end_matches('/'),
-        path.trim_start_matches('/')
-    )
+        unreachable_at.map(|at| at.elapsed()),
+    );
+    format!("{base}/{}", path.trim_start_matches('/'))
 }
 
 fn resolve_account_api_base_url(
@@ -5570,23 +5570,23 @@ mod tests {
 
     #[test]
     fn routes_around_cloudflare_for_thirty_minutes_after_it_fails() {
-        let prod = PRODUCTION_ACCOUNT_API_BASE_URL.to_string();
+        let prod = PRODUCTION_ACCOUNT_API_BASE_URL;
         let minute = Some(std::time::Duration::from_secs(60));
-        assert_eq!(route_around_cloudflare(prod.clone(), None), prod);
+        assert_eq!(route_around_cloudflare(prod, None), prod);
         assert_eq!(
-            route_around_cloudflare(prod.clone(), minute),
+            route_around_cloudflare(prod, minute),
             DIRECT_ACCOUNT_API_BASE_URL
         );
         assert_eq!(
-            route_around_cloudflare(prod.clone(), Some(DIRECT_API_STICKY)),
+            route_around_cloudflare(prod, Some(DIRECT_API_STICKY)),
             prod
         );
-        let local = "http://127.0.0.1:3000/api/v1".to_string();
-        assert_eq!(route_around_cloudflare(local.clone(), minute), local);
+        let local = "http://127.0.0.1:3000/api/v1";
+        assert_eq!(route_around_cloudflare(local, minute), local);
     }
 
     #[test]
-    fn a_failed_connect_to_extraheadroom_com_switches_hosts() {
+    fn a_retry_with_the_original_api_base_uses_the_direct_host_after_a_failed_connect() {
         // Resolved to a closed local port, so the connect fails offline.
         let client = reqwest::blocking::Client::builder()
             .resolve("extraheadroom.com", "127.0.0.1:1".parse().unwrap())
@@ -5594,12 +5594,20 @@ mod tests {
             .tls_built_in_root_certs(false)
             .build()
             .unwrap();
-        *CLOUDFLARE_UNREACHABLE_AT.lock() = None;
+        let previous = CLOUDFLARE_UNREACHABLE_AT.lock().take();
+        let base = format!("{PRODUCTION_ACCOUNT_API_BASE_URL}/");
         let sent = client
             .get("https://extraheadroom.com:1/api/v1/desktop/config")
             .send_api();
+        let retry = super::join_url(&base, "desktop/account/activate");
+        let failed_over = CLOUDFLARE_UNREACHABLE_AT.lock().is_some();
+        *CLOUDFLARE_UNREACHABLE_AT.lock() = previous;
         assert!(sent.is_err());
-        assert!(CLOUDFLARE_UNREACHABLE_AT.lock().is_some());
+        assert!(failed_over);
+        assert_eq!(
+            retry,
+            format!("{DIRECT_ACCOUNT_API_BASE_URL}/desktop/account/activate")
+        );
     }
 
     #[test]
