@@ -11842,14 +11842,6 @@ fn auto_pause_notification_body(startup_error: Option<&str>) -> String {
     }
 }
 
-/// Every 5s, check whether the Python proxy is actually reachable while the
-/// app thinks the runtime should be up. If it isn't, try to restart via
-/// `ensure_headroom_running`. After 3 consecutive failures (~15s down) we
-/// give up: pause the runtime, flip `proxy_bypass=true` so the Rust intercept
-/// passes traffic straight through to api.anthropic.com, and notify the user.
-/// The user's `~/.claude/settings.json` env, hook, and shell blocks stay
-/// intact — `start_headroom` clears bypass and brings Python back up without
-/// needing to re-install anything on disk.
 /// A backend whose upstream pool is wedged still answers /readyz, but fails
 /// every request with a PoolTimeout until it restarts (user 6153 on
 /// 2026-12-07: 147 of 148 Codex requests, all day). One desktop never has the
@@ -11901,6 +11893,33 @@ impl PoolWedgeWatch {
     }
 }
 
+fn restart_pool_wedge(
+    state: &AppState,
+    observed_pid: Option<u32>,
+    pool_wedge: &mut PoolWedgeWatch,
+) -> bool {
+    if !state.stop_headroom_for_pool_wedge(observed_pid) {
+        return false;
+    }
+    pool_wedge.restarted(std::time::Instant::now());
+    // warn -> Sentry: one event per restart says how often this fires.
+    log::warn!(
+        "watchdog: stopped backend with a wedged upstream pool (PoolTimeout); starting replacement"
+    );
+    // Re-read the live pause and pricing gates in the normal start path,
+    // since either can change during the stop.
+    if let Err(err) = state.ensure_headroom_running() {
+        log::info!("watchdog: restart after pool wedge failed: {err:#}");
+    }
+    true
+}
+
+/// Every 5s, check whether the Python proxy is actually reachable while the
+/// app thinks the runtime should be up. If it isn't, try to restart via
+/// `ensure_headroom_running`. After 3 consecutive failures (~15s down) we
+/// give up: pause the runtime, flip `proxy_bypass=true` so the Rust intercept
+/// passes traffic straight through to api.anthropic.com, and notify the user.
+/// The user's client settings stay wired so Resume can bring Python back up.
 fn spawn_proxy_watchdog(app: AppHandle) {
     const POLL: std::time::Duration = std::time::Duration::from_secs(5);
     const MAX_CONSECUTIVE_FAILURES: u32 = 3;
@@ -12101,6 +12120,8 @@ fn spawn_proxy_watchdog(app: AppHandle) {
                 continue;
             }
 
+            let pool_wedged =
+                pool_wedge.should_restart(pool_timeout_count, std::time::Instant::now());
             if runtime.proxy_reachable {
                 consecutive_failures = 0;
                 hung_kill_attempted = false;
@@ -12117,20 +12138,8 @@ fn spawn_proxy_watchdog(app: AppHandle) {
                 // End of "down episode" — re-arm Sentry capture so a future
                 // crash fires a fresh event.
                 WATCHDOG_DOWN_CAPTURED.store(false, Ordering::Release);
-                if pool_wedge.should_restart(pool_timeout_count, std::time::Instant::now())
-                    && state.stop_headroom_for_pool_wedge(runtime.headroom_pid)
+                if pool_wedged && restart_pool_wedge(&state, runtime.headroom_pid, &mut pool_wedge)
                 {
-                    pool_wedge.restarted(std::time::Instant::now());
-                    // warn -> Sentry: one event per restart says how often
-                    // this fires across the fleet.
-                    log::warn!(
-                        "watchdog: stopped backend with a wedged upstream pool (PoolTimeout); starting replacement"
-                    );
-                    // Re-read the live pause and pricing gates in the normal
-                    // start path, since either can change during the stop.
-                    if let Err(err) = state.ensure_headroom_running() {
-                        log::info!("watchdog: restart after pool wedge failed: {err:#}");
-                    }
                     continue;
                 }
                 if !kompress_prefetch_spawned {
@@ -12174,11 +12183,21 @@ fn spawn_proxy_watchdog(app: AppHandle) {
             // forwards nothing to an unselected port and no strike is ever
             // counted, so adopt it here; ensure_headroom_running vets argv
             // before selecting.
-            if !crate::backend_port::selected()
-                && (tolerant_outcome == "ok" || readyz_failure_is_upstream_only(&tolerant_outcome))
-            {
-                if let Err(err) = state.ensure_headroom_running() {
-                    log::info!("watchdog: adopting unselected backend failed: {err:#}");
+            // /readyz's upstream HEAD can also exhaust the same pool as
+            // client requests. An upstream-only 503 still allows pool
+            // recovery when the intercept has separately seen strikes.
+            let upstream_only = readyz_failure_is_upstream_only(&tolerant_outcome);
+            if tolerant_outcome == "ok" || upstream_only {
+                if !crate::backend_port::selected() {
+                    if let Err(err) = state.ensure_headroom_running() {
+                        log::info!("watchdog: adopting unselected backend failed: {err:#}");
+                    }
+                } else if pool_wedged
+                    && restart_pool_wedge(&state, runtime.headroom_pid, &mut pool_wedge)
+                {
+                    consecutive_failures = 0;
+                    hung_kill_attempted = false;
+                    continue;
                 }
             }
             if tolerant_outcome == "ok" {
@@ -12192,7 +12211,7 @@ fn spawn_proxy_watchdog(app: AppHandle) {
             // process itself is alive and healthy — only the cached upstream
             // probe is down (network blip / sleep-wake). /readyz is a readiness
             // signal, not a liveness one; don't count it as the process dying.
-            if readyz_failure_is_upstream_only(&tolerant_outcome) {
+            if upstream_only {
                 log::info!(
                     "watchdog: backend /readyz 503 with only upstream unhealthy (transient connectivity); not counting failure"
                 );
@@ -17759,18 +17778,34 @@ Some unrelated content.
 
     #[test]
     fn pool_wedge_recovery_preserves_a_pause_or_gate_changed_during_the_stop() {
+        let (_, recovery) = include_str!("lib.rs")
+            .split_once("fn restart_pool_wedge(")
+            .expect("pool wedge recovery present");
+        let (recovery, _) = recovery
+            .split_once("fn spawn_proxy_watchdog(")
+            .expect("end of pool wedge recovery");
+        assert!(recovery.contains("state.stop_headroom_for_pool_wedge(observed_pid)"));
+        assert!(recovery.contains("state.ensure_headroom_running()"));
+        assert!(!recovery.contains("state.resume_runtime()"));
+    }
+
+    #[test]
+    fn pool_wedge_recovery_can_run_when_readyz_reports_only_upstream_unhealthy() {
         let (_, watchdog) = include_str!("lib.rs")
             .split_once("fn spawn_proxy_watchdog(")
             .expect("watchdog present");
-        let (_, recovery) = watchdog
-            .split_once("if pool_wedge.should_restart(")
-            .expect("pool wedge recovery present");
-        let (recovery, _) = recovery
-            .split_once("if !kompress_prefetch_spawned")
-            .expect("end of pool wedge recovery");
-        assert!(recovery.contains("state.stop_headroom_for_pool_wedge(runtime.headroom_pid)"));
-        assert!(recovery.contains("state.ensure_headroom_running()"));
-        assert!(!recovery.contains("state.resume_runtime()"));
+        let (_, reprobe) = watchdog
+            .split_once("let tolerant_outcome =")
+            .expect("direct readiness probe present");
+        let (reprobe, _) = reprobe
+            .split_once("if tolerant_outcome == \"ok\" {")
+            .expect("end of common re-probe handling");
+        assert!(reprobe.contains("if tolerant_outcome == \"ok\" || upstream_only"));
+        assert!(reprobe.contains("readyz_failure_is_upstream_only(&tolerant_outcome)"));
+        assert!(reprobe.contains("else if pool_wedged"));
+        assert!(
+            reprobe.contains("restart_pool_wedge(&state, runtime.headroom_pid, &mut pool_wedge)")
+        );
     }
 
     #[test]
