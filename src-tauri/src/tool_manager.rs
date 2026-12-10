@@ -3037,6 +3037,21 @@ pub struct ToolManager {
     /// When `rtk gain` last failed to run, so a blocked rtk is not retried on
     /// every Home poll (see `rtk_gain_output`).
     rtk_gain_failed_at: Arc<Mutex<Option<Instant>>>,
+    /// Set when a running process kept the signed runtime swap from moving
+    /// the live runtime aside: this process runs the runtime that is there,
+    /// and a later launch swaps (RUST-A8).
+    signed_swap_deferred: Arc<AtomicBool>,
+}
+
+/// The signed runtime swap stopped before it changed the live runtime,
+/// because a running process kept it from being moved aside.
+#[derive(Debug)]
+struct LiveRuntimeInUse;
+
+impl std::fmt::Display for LiveRuntimeInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the installed runtime is in use")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3439,6 +3454,7 @@ impl ToolManager {
             plugin_latest_cache: Arc::new(Mutex::new(None)),
             first_backend_start: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             rtk_gain_failed_at: Arc::new(Mutex::new(None)),
+            signed_swap_deferred: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -3709,7 +3725,10 @@ impl ToolManager {
     }
 
     fn signed_runtime_generation_matches(&self, generation: &str) -> bool {
-        crate::state::read_state_file(&self.runtime.runtime_dir.join("SIGNED_RUNTIME_GENERATION"))
+        self.signed_swap_deferred.load(Ordering::Acquire)
+            || crate::state::read_state_file(
+                &self.runtime.runtime_dir.join("SIGNED_RUNTIME_GENERATION"),
+            )
             .is_ok_and(|installed| {
                 std::str::from_utf8(&installed).is_ok_and(|value| value.trim() == generation)
             })
@@ -5819,7 +5838,13 @@ impl ToolManager {
         F: FnMut(BootstrapStepUpdate),
     {
         if signed_windows_runtime_sha().is_some() {
-            self.install_signed_windows_runtime(progress)?;
+            if let Err(err) = self.install_signed_windows_runtime(progress) {
+                if err.downcast_ref::<LiveRuntimeInUse>().is_none()
+                    || !self.defer_signed_runtime_swap(&err)
+                {
+                    return Err(err);
+                }
+            }
             return Ok(self.runtime.clone());
         }
         // Persist every milestone to the attempt marker. If this attempt dies
@@ -5937,6 +5962,30 @@ impl ToolManager {
         self.runtime
             .downloads_dir
             .join(format!("windows-signed-runtime-{sha}.tar.gz"))
+    }
+
+    /// RUST-A8: a process running from the live runtime (the VS Code
+    /// wrapper, an MCP server; on Windows on Arm any x64 one) kept the swap
+    /// from moving it aside, and stopping it could end the user's session.
+    /// Runs the runtime that is there until a later launch swaps, unless it
+    /// is missing something besides the new signature.
+    fn defer_signed_runtime_swap(&self, err: &anyhow::Error) -> bool {
+        self.signed_swap_deferred.store(true, Ordering::Release);
+        if let Some(missing) = self.missing_runtime_marker() {
+            self.signed_swap_deferred.store(false, Ordering::Release);
+            log::info!("signed runtime swap not deferred: {missing} is missing");
+            return false;
+        }
+        log::info!("signed runtime swap deferred to a later launch: {err:#}");
+        // Info, own issue: a host that never gets to swap shows up here.
+        sentry::with_scope(
+            |scope| {
+                scope.set_fingerprint(Some(["signed_runtime_swap_deferred"].as_slice()));
+                scope.set_extra("error_chain", format!("{err:#}").into());
+            },
+            || sentry::capture_message("signed_runtime_swap_deferred", sentry::Level::Info),
+        );
+        true
     }
 
     /// Release builds on Windows unpack the CI-signed environment. Creating a
@@ -6091,7 +6140,7 @@ impl ToolManager {
                     } else {
                         self.runtime.managed_python()
                     };
-                    return Err(held_by(err, interpreter));
+                    return Err(held_by(err, interpreter).context(LiveRuntimeInUse));
                 }
             }
         }
@@ -24711,6 +24760,35 @@ Always run the linter first.
         assert_eq!(manager.missing_runtime_marker(), Some("venv READY flag"));
         fs::remove_file(&landmark).expect("remove landmark");
         assert!(!runtime.standalone_runtime_intact());
+    }
+
+    #[test]
+    fn a_held_live_runtime_defers_the_signed_swap_only_while_it_still_works() {
+        let (root, runtime, manager) = seed_test_runtime("signed-swap-deferred");
+        let generation = "2:python-sha:wheel-sha:lock-sha";
+        let held =
+            anyhow::anyhow!("Access is denied. (os error 5)").context(super::LiveRuntimeInUse);
+        fs::write(runtime.ready_flag(), b"").unwrap();
+        assert!(
+            !manager.defer_signed_runtime_swap(&held),
+            "a runtime missing its interpreter cannot run in the meantime"
+        );
+        assert!(manager.runtime_recovery_needed(Some(generation)));
+
+        for marker in [runtime.managed_python(), runtime.standalone_python()] {
+            fs::create_dir_all(marker.parent().unwrap()).unwrap();
+            fs::write(marker, b"").unwrap();
+        }
+        seed_stdlib_landmark(&runtime);
+        fs::write(runtime.venv_dir.join("pyvenv.cfg"), b"").unwrap();
+        assert!(manager.runtime_recovery_needed(Some(generation)));
+        assert!(held.downcast_ref::<super::LiveRuntimeInUse>().is_some());
+        assert!(manager.defer_signed_runtime_swap(&held));
+        assert!(
+            !manager.runtime_recovery_needed(Some(generation)),
+            "the old runtime runs until a later launch swaps"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
