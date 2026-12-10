@@ -3473,9 +3473,21 @@ pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
     })
 }
 
+/// `create_dir_all`, retried once on EEXIST. std answers EEXIST when its mkdir
+/// finds the path but the `is_dir` check right after does not, so a folder
+/// replaced or removed in between failed the write with nothing in the way
+/// (RUST-YE: Headroom's own config folder, one Mac). A real obstruction fails
+/// again and gets named.
+fn create_dir_all_settled(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir).or_else(|err| match err.kind() {
+        std::io::ErrorKind::AlreadyExists => std::fs::create_dir_all(dir),
+        _ => Err(err),
+    })
+}
+
 /// `create_dir_all` whose error names what is in the way.
 fn create_dir_all_explained(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir).map_err(|err| {
+    create_dir_all_settled(dir).map_err(|err| {
         let in_the_way = dir_in_the_way(dir);
         anyhow::Error::new(err).context(format!("creating {}{in_the_way}", dir.display()))
     })
@@ -3528,7 +3540,7 @@ fn atomic_write_at(path: &Path, contents: &[u8]) -> Result<()> {
     // One guard here covers every caller instead of auditing all of them.
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|err| {
+            create_dir_all_settled(parent).map_err(|err| {
                 let note = crate::env_fault::failed(path, crate::env_fault::Op::Write, &err);
                 let in_the_way = dir_in_the_way(parent);
                 anyhow!("creating {}{in_the_way}: {err}{note}", parent.display())
