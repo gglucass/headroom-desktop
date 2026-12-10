@@ -6589,7 +6589,7 @@ fn grok_settings_changed(original: toml::Table, rendered: toml::Table) -> Vec<St
                 x.map_or(Some(&empty), toml::Value::as_table),
                 y.map_or(Some(&empty), toml::Value::as_table),
             ) {
-                (Some(x), Some(y)) => diff(x, y, &path, out),
+                (Some(x), Some(y)) if !x.is_empty() || !y.is_empty() => diff(x, y, &path, out),
                 // Compare serialized values so a valid NaN setting also compares equal.
                 _ if x.map(ToString::to_string) == y.map(ToString::to_string) => {}
                 _ => out.push(path),
@@ -18740,6 +18740,30 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:6767
         );
         assert!(!err.contains("midnight"), "{err}");
         assert_eq!(fs::read_to_string(&config).unwrap(), appended);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn grok_config_refuses_to_remove_an_empty_user_table() {
+        let home = TestHome::new();
+        fs::write(home.path().join(".zshrc"), "# user zshrc\n").unwrap();
+        fs::write(home.path().join(".zshenv"), "# user zshenv\n").unwrap();
+        super::apply_client_setup("grok_build").expect("apply_client_setup succeeds");
+        let config = home.path().join(".grok").join("config.toml");
+        let end = "# <<< headroom:grok_build_proxy <<<";
+        let with_empty_table = fs::read_to_string(&config)
+            .unwrap()
+            .replace(end, &format!("[mcp]\n{end}"));
+        fs::write(&config, &with_empty_table).unwrap();
+
+        let err = super::apply_client_setup("grok_build").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("would also change mcp;"),
+            "{err:#}"
+        );
+        let err = super::disable_client_setup("grok_build").unwrap_err();
+        assert!(format!("{err:#}").contains("would change mcp;"), "{err:#}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), with_empty_table);
     }
 
     #[test]
