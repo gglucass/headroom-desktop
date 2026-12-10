@@ -13948,6 +13948,37 @@ fn download_progress_step(
     }
 }
 
+/// A 206 response is usable only if its single byte range starts where the
+/// staged file ends. A proxy can return a cached slice for a different offset.
+fn download_range_matches(response: &reqwest::blocking::Response, offset: u64) -> bool {
+    fn parse(value: &str) -> Option<(u64, u64)> {
+        let (unit, range) = value.split_once(' ')?;
+        let (bounds, total) = range.split_once('/')?;
+        let (start, end) = bounds.split_once('-')?;
+        let start = start.parse::<u64>().ok()?;
+        let end = end.parse::<u64>().ok()?.checked_add(1)?;
+        if !unit.eq_ignore_ascii_case("bytes")
+            || end <= start
+            || (total != "*" && total.parse::<u64>().ok()? < end)
+        {
+            return None;
+        }
+        Some((start, end))
+    }
+
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|header| parse(header.to_str().ok()?))
+        .is_some_and(|(start, end)| {
+            offset > 0
+                && start == offset
+                && response
+                    .content_length()
+                    .is_none_or(|len| len == end - start)
+        })
+}
+
 /// Download `url` to `destination` with an optional progress callback.
 ///
 /// The callback receives `(downloaded_bytes, total_bytes)` and is called at
@@ -13996,35 +14027,83 @@ where
     let tmp_path = destination.with_extension("partial");
     const MAX_ATTEMPTS: u32 = 5;
     let mut last_err = anyhow::anyhow!("no attempts made");
+    let _ = std::fs::remove_file(&tmp_path);
+    let mut keep_partial = false;
 
     for attempt in 0..MAX_ATTEMPTS {
         if attempt > 0 {
             // 2s, 4s, 8s, 16s between attempts.
             std::thread::sleep(Duration::from_secs(1u64 << attempt));
         }
-        let _ = std::fs::remove_file(&tmp_path);
-
+        // RUST-GV: a network that drops long transfers (10054, EOF, TLS
+        // decrypt errors) failed all five restarts from zero, so a body cut
+        // mid-stream keeps its bytes and the next attempt asks for the rest.
+        // Only with a sha256 to verify the joined file against.
         let result = (|| -> Result<()> {
-            let mut response = client
-                .get(url)
+            let offset = if keep_partial {
+                std::fs::metadata(&tmp_path).map_or(0, |m| m.len())
+            } else {
+                0
+            };
+            // If a proxy keeps failing range requests before the body, give
+            // the last attempt a full GET. A cut body below can still keep
+            // its bytes for that attempt.
+            keep_partial &= attempt + 2 < MAX_ATTEMPTS;
+            let mut request = client.get(url);
+            if offset > 0 {
+                request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+            }
+            let response = request
                 .send()
-                .with_context(|| format!("downloading {}", url))?
+                .with_context(|| format!("downloading {}", url))?;
+            // A transport failure or transient HTTP error before the body
+            // leaves the saved prefix intact. A rejected range (such as 416)
+            // clears it so the next attempt starts with a full request.
+            keep_partial &= response.status().is_server_error()
+                || matches!(
+                    response.status(),
+                    reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
+                );
+            let mut response = response
                 .error_for_status()
                 .with_context(|| format!("downloading {}", url))?;
 
-            let total_bytes = response.content_length();
-            // direct-write: download staging in Headroom's cache, sha256-verified before the rename
-            let mut file = std::fs::File::create(&tmp_path)
-                .with_context(|| format!("creating {}", tmp_path.display()))?;
             let mut hasher = Sha256::new();
+            let resumed = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+            if resumed && !download_range_matches(&response, offset) {
+                bail!("unexpected Content-Range downloading {url} at byte {offset}");
+            }
+            let mut file = if resumed {
+                std::io::copy(
+                    &mut std::fs::File::open(&tmp_path)
+                        .with_context(|| format!("opening {}", tmp_path.display()))?,
+                    &mut hasher,
+                )
+                .with_context(|| format!("hashing {}", tmp_path.display()))?;
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&tmp_path)
+                    .with_context(|| format!("opening {}", tmp_path.display()))?
+            } else {
+                // direct-write: download staging in Headroom's cache, sha256-verified before the rename
+                std::fs::File::create(&tmp_path)
+                    .with_context(|| format!("creating {}", tmp_path.display()))?
+            };
+            let mut downloaded: u64 = if resumed { offset } else { 0 };
+            let total_bytes = response.content_length().map(|n| n + downloaded);
             let mut buf = vec![0u8; 64 * 1024];
-            let mut downloaded: u64 = 0;
-            on_progress(0, total_bytes);
-            publish_inflight_download(url, 0, total_bytes);
+            on_progress(downloaded, total_bytes);
+            publish_inflight_download(url, downloaded, total_bytes);
             let mut last_emit = Instant::now();
 
             loop {
-                let n = response.read(&mut buf).context("reading download body")?;
+                let n = match response.read(&mut buf) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        keep_partial = expected_sha256.is_some();
+                        return Err(anyhow::Error::new(e).context("reading download body"));
+                    }
+                };
                 if n == 0 {
                     break;
                 }
@@ -14074,7 +14153,12 @@ where
 
         match result {
             Ok(()) => return Ok(()),
-            Err(e) => last_err = e,
+            Err(e) => {
+                if !keep_partial {
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+                last_err = e;
+            }
         }
     }
 
@@ -26295,6 +26379,123 @@ Always run the linter first.
         assert_eq!(
             super::fetch_serena_output_tokens(&format!("http://127.0.0.1:{dead_port}")),
             None
+        );
+    }
+
+    // Promise 10 bytes, send 4, hang up.
+    const CUT_DOWNLOAD: &str =
+        "HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\n0123";
+    const COMPLETE_DOWNLOAD: &str =
+        "HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\n0123456789";
+    const UNAVAILABLE_DOWNLOAD: &str =
+        "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+    fn check_scripted_download<const N: usize>(
+        responses: [&'static str; N],
+        expected_ranges: [Option<&str>; N],
+    ) {
+        use std::io::BufRead;
+
+        let body: &[u8] = b"0123456789";
+        let sha = super::sha256_bytes(body);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let mut ranges = Vec::new();
+            for response in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("timeout");
+                let mut range = None;
+                for line in std::io::BufReader::new(&stream).lines() {
+                    let line = line.expect("read request header");
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("range") {
+                            range = Some(value.trim().to_owned());
+                        }
+                    }
+                }
+                ranges.push(range);
+                std::io::Write::write_all(&mut stream, response.as_bytes()).expect("write");
+            }
+            ranges
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("python.tar.gz");
+        super::download_to_path_with_progress(
+            &format!("http://127.0.0.1:{port}/python.tar.gz"),
+            &dest,
+            Some(&sha),
+            |_, _| {},
+        )
+        .expect("resumed download");
+        assert_eq!(fs::read(&dest).expect("read"), body);
+        assert_eq!(
+            server.join().expect("server"),
+            expected_ranges.map(|range| range.map(str::to_owned))
+        );
+    }
+
+    /// RUST-GV: a body cut mid-stream resumes with a Range request instead of
+    /// restarting from zero, and the joined file still verifies.
+    #[test]
+    fn a_download_cut_mid_body_resumes_from_the_partial() {
+        check_scripted_download(
+            [
+                CUT_DOWNLOAD,
+                "HTTP/1.1 206 Partial Content\r\ncontent-length: 6\r\ncontent-range: bytes 4-9/10\r\nconnection: close\r\n\r\n456789",
+            ],
+            [None, Some("bytes=4-")],
+        );
+    }
+
+    #[test]
+    fn a_download_retains_its_partial_through_failed_range_requests() {
+        check_scripted_download(
+            [
+                CUT_DOWNLOAD,
+                "", // Disconnect before sending response headers.
+                UNAVAILABLE_DOWNLOAD,
+                COMPLETE_DOWNLOAD,
+            ],
+            [None, Some("bytes=4-"), Some("bytes=4-"), Some("bytes=4-")],
+        );
+    }
+
+    #[test]
+    fn a_download_tries_a_full_request_after_repeated_range_failures() {
+        check_scripted_download(
+            [
+                CUT_DOWNLOAD,
+                UNAVAILABLE_DOWNLOAD,
+                UNAVAILABLE_DOWNLOAD,
+                UNAVAILABLE_DOWNLOAD,
+                COMPLETE_DOWNLOAD,
+            ],
+            [
+                None,
+                Some("bytes=4-"),
+                Some("bytes=4-"),
+                Some("bytes=4-"),
+                None,
+            ],
+        );
+    }
+
+    #[test]
+    fn a_download_restarts_after_a_misaligned_range_response() {
+        check_scripted_download(
+            [
+                CUT_DOWNLOAD,
+                // This reply starts at byte 2 instead of byte 4 and is itself cut short.
+                "HTTP/1.1 206 Partial Content\r\ncontent-length: 8\r\ncontent-range: bytes 2-9/10\r\nconnection: close\r\n\r\n23",
+                COMPLETE_DOWNLOAD,
+            ],
+            [None, Some("bytes=4-"), None],
         );
     }
 

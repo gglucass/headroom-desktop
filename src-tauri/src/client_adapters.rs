@@ -3473,9 +3473,21 @@ pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
     })
 }
 
+/// `create_dir_all`, retried once on EEXIST. std answers EEXIST when its mkdir
+/// finds the path but the `is_dir` check right after does not, so a folder
+/// replaced or removed in between failed the write with nothing in the way
+/// (RUST-YE: Headroom's own config folder, one Mac). A real obstruction fails
+/// again and gets named.
+fn create_dir_all_settled(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir).or_else(|err| match err.kind() {
+        std::io::ErrorKind::AlreadyExists => std::fs::create_dir_all(dir),
+        _ => Err(err),
+    })
+}
+
 /// `create_dir_all` whose error names what is in the way.
 fn create_dir_all_explained(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir).map_err(|err| {
+    create_dir_all_settled(dir).map_err(|err| {
         let in_the_way = dir_in_the_way(dir);
         anyhow::Error::new(err).context(format!("creating {}{in_the_way}", dir.display()))
     })
@@ -3528,7 +3540,7 @@ fn atomic_write_at(path: &Path, contents: &[u8]) -> Result<()> {
     // One guard here covers every caller instead of auditing all of them.
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|err| {
+            create_dir_all_settled(parent).map_err(|err| {
                 let note = crate::env_fault::failed(path, crate::env_fault::Op::Write, &err);
                 let in_the_way = dir_in_the_way(parent);
                 anyhow!("creating {}{in_the_way}: {err}{note}", parent.display())
@@ -6558,8 +6570,43 @@ fn grok_proxy_routes_match(config: &toml::Table) -> bool {
 
 /// A valid render can still edit a header-looking line in a multiline value
 /// or swallow unrelated settings inside a marker. Compare the parsed files
-/// after discarding the routes and their empty parent tables.
-fn grok_config_without_proxy_routes(mut config: toml::Table) -> Result<String> {
+/// after discarding the routes and their empty parent tables, and return the
+/// dotted paths that differ. Names only, never values: the list goes into an
+/// error the app shows and Sentry receives (RUST-T8 had no clue which).
+fn grok_settings_changed(original: toml::Table, rendered: toml::Table) -> Vec<String> {
+    fn diff(a: &toml::Table, b: &toml::Table, prefix: &str, out: &mut Vec<String>) {
+        let empty = toml::Table::new();
+        let keys: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+        for key in keys {
+            let path = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            let (x, y) = (a.get(key), b.get(key));
+            // A table missing on one side lists its keys, not just its name.
+            match (
+                x.map_or(Some(&empty), toml::Value::as_table),
+                y.map_or(Some(&empty), toml::Value::as_table),
+            ) {
+                (Some(x), Some(y)) if !x.is_empty() || !y.is_empty() => diff(x, y, &path, out),
+                // Compare serialized values so a valid NaN setting also compares equal.
+                _ if x.map(ToString::to_string) == y.map(ToString::to_string) => {}
+                _ => out.push(path),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    diff(
+        &grok_config_without_proxy_routes(original),
+        &grok_config_without_proxy_routes(rendered),
+        "",
+        &mut out,
+    );
+    out
+}
+
+fn grok_config_without_proxy_routes(mut config: toml::Table) -> toml::Table {
     fn remove_route(config: &mut toml::Table, path: &str, key: &str) {
         let (name, child) = path.split_once('.').unwrap_or((path, ""));
         let Some(table) = config.get_mut(name).and_then(toml::Value::as_table_mut) else {
@@ -6578,8 +6625,7 @@ fn grok_config_without_proxy_routes(mut config: toml::Table) -> Result<String> {
     for (path, key) in GROK_PROXY_KEYS {
         remove_route(&mut config, path, key);
     }
-    // Compare serialized values so a valid NaN setting also compares equal.
-    Ok(toml::to_string(&config)?)
+    config
 }
 
 fn configure_grok_proxy_block() -> Result<(Vec<String>, Vec<String>)> {
@@ -6618,13 +6664,18 @@ fn configure_grok_proxy_block() -> Result<(Vec<String>, Vec<String>)> {
             err.message()
         )
     })?;
-    if !grok_proxy_routes_match(&rendered)
-        || grok_config_without_proxy_routes(original)?
-            != grok_config_without_proxy_routes(rendered)?
-    {
+    if !grok_proxy_routes_match(&rendered) {
         anyhow::bail!(
             "rendered {} could not safely redirect the Grok proxy routes; refusing to overwrite",
             path.display()
+        );
+    }
+    let changed = grok_settings_changed(original, rendered);
+    if !changed.is_empty() {
+        anyhow::bail!(
+            "redirecting the Grok proxy routes in {} would also change {}; refusing to overwrite",
+            path.display(),
+            changed.join(", ")
         );
     }
 
@@ -6678,10 +6729,13 @@ fn remove_grok_proxy_block() -> Result<()> {
         let rendered = normalized.parse::<toml::Table>().map_err(|_| {
             anyhow!("removing the Grok proxy routes from {} would make it invalid TOML; refusing to overwrite", path.display())
         })?;
-        if grok_config_without_proxy_routes(original)?
-            != grok_config_without_proxy_routes(rendered)?
-        {
-            anyhow::bail!("removing the Grok proxy routes from {} would change other settings; refusing to overwrite", path.display());
+        let changed = grok_settings_changed(original, rendered);
+        if !changed.is_empty() {
+            anyhow::bail!(
+                "removing the Grok proxy routes from {} would change {}; refusing to overwrite",
+                path.display(),
+                changed.join(", ")
+            );
         }
     }
     let _ = backup_if_exists(&path)?;
@@ -18661,6 +18715,55 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:6767
         fs::write(&config, &already_routed).unwrap();
         assert!(super::disable_client_setup("grok_build").is_err());
         assert_eq!(fs::read_to_string(&config).unwrap(), already_routed);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn grok_config_refusal_names_the_settings_it_would_change() {
+        let home = TestHome::new();
+        fs::write(home.path().join(".zshrc"), "# user zshrc\n").unwrap();
+        fs::write(home.path().join(".zshenv"), "# user zshenv\n").unwrap();
+        super::apply_client_setup("grok_build").expect("apply_client_setup succeeds");
+        let config = home.path().join(".grok").join("config.toml");
+        // A line appended after Headroom's block belongs to the block's last
+        // table, so a re-render would move it. RUST-T8 refused with no clue
+        // which setting: name it, never its value, and keep the file.
+        let appended = format!(
+            "{}theme = \"midnight\"\n",
+            fs::read_to_string(&config).unwrap()
+        );
+        fs::write(&config, &appended).unwrap();
+        let err = format!("{:#}", super::apply_client_setup("grok_build").unwrap_err());
+        assert!(
+            err.contains("would also change endpoints.theme, theme;"),
+            "{err}"
+        );
+        assert!(!err.contains("midnight"), "{err}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), appended);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn grok_config_refuses_to_remove_an_empty_user_table() {
+        let home = TestHome::new();
+        fs::write(home.path().join(".zshrc"), "# user zshrc\n").unwrap();
+        fs::write(home.path().join(".zshenv"), "# user zshenv\n").unwrap();
+        super::apply_client_setup("grok_build").expect("apply_client_setup succeeds");
+        let config = home.path().join(".grok").join("config.toml");
+        let end = "# <<< headroom:grok_build_proxy <<<";
+        let with_empty_table = fs::read_to_string(&config)
+            .unwrap()
+            .replace(end, &format!("[mcp]\n{end}"));
+        fs::write(&config, &with_empty_table).unwrap();
+
+        let err = super::apply_client_setup("grok_build").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("would also change mcp;"),
+            "{err:#}"
+        );
+        let err = super::disable_client_setup("grok_build").unwrap_err();
+        assert!(format!("{err:#}").contains("would change mcp;"), "{err:#}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), with_empty_table);
     }
 
     #[test]

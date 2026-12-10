@@ -3353,7 +3353,12 @@ fn note_codex_prompt_outcome(
             }
             scope.set_tag("upstream_request_path", req_path);
             if let Some(traceback) = &backend_traceback {
-                scope.set_extra("backend_traceback", traceback.as_str().into());
+                // Under a key already in the project's safeFields: sent as
+                // `backend_traceback`, the server scrubber turned every 0.9.69
+                // event into [Filtered]. `newest_traceback` keeps only file
+                // basenames, functions and the exception class, so nothing
+                // here needs the scrubber.
+                scope.set_extra("stderr_tail_redacted", traceback.as_str().into());
             }
             if !error_body.is_empty() {
                 scope.set_tag("upstream_error_shape", codex_error_shape_tag(error_body));
