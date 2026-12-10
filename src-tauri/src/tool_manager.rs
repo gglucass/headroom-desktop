@@ -3984,7 +3984,19 @@ impl ToolManager {
             };
             if let Some((detail, pid)) = occupant {
                 let try_bind = |port: u16| TcpListener::bind(("127.0.0.1", port)).is_ok();
-                match backend_port::select_fallback(detail.clone(), pid, try_bind) {
+                // A reserved range (Hyper-V, WSL2, Docker) can cover 6768-6790
+                // whole, so the backend never started (RUST-PN, 10013 on all
+                // 23): take a port the OS picks, which is never a reserved one.
+                let selected = backend_port::select_fallback(detail.clone(), pid, try_bind)
+                    .or_else(|all| match backend_port::os_assigned() {
+                        Some(port) => Ok(SelectedFallback {
+                            port,
+                            original_occupant: all.original_occupant,
+                            original_pid: all.original_pid,
+                        }),
+                        None => Err(all),
+                    });
+                match selected {
                     Ok(SelectedFallback {
                         port,
                         original_occupant,

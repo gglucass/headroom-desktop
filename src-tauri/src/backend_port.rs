@@ -103,9 +103,22 @@ pub fn select_fallback(
     })
 }
 
+/// A free loopback port the OS picks, released for the backend to bind.
+pub fn os_assigned() -> Option<u16> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    listener.local_addr().ok().map(|addr| addr.port())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn os_assigned_returns_a_port_the_backend_can_bind() {
+        let port = os_assigned().expect("the OS hands out a loopback port");
+        assert_ne!(port, 0);
+        std::net::TcpListener::bind(("127.0.0.1", port)).expect("released for the backend");
+    }
 
     #[test]
     fn default_port_is_6768() {
