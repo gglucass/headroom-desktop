@@ -142,6 +142,10 @@ jobs:
         with:
           workspaces: |
             src-tauri -> target
+          # PR and dispatch runs restore main's or staging's cache. Their own
+          # ~2.5 GB copies pushed the repo past its 10 GB cap and evicted the
+          # signed Windows runtime, which then had to be signed again.
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging' }}
 
       - name: Install frontend dependencies
         run: npm ci
@@ -214,6 +218,7 @@ jobs:
         with:
           workspaces: |
             src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging' }}
 
       - name: Install frontend dependencies
         run: npm ci
@@ -291,6 +296,7 @@ jobs:
         with:
           workspaces: |
             src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging' }}
 
       - name: Clippy (warnings are errors)
         # The 2026-09-21 restart-marker writer was never called, and the only

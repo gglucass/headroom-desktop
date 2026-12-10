@@ -24542,6 +24542,8 @@ Always run the linter first.
             include_str!("../../.github/workflows/release-windows-download.yml"),
         ] {
             assert!(workflow.contains("./scripts/publish-windows-signed-runtime.sh"));
+            // Main re-signed ~690 files for every runtime staging had signed.
+            assert!(workflow.contains("./scripts/publish-windows-signed-runtime.sh reuse"));
             assert!(
                 !workflow.contains("tauri.signed-windows.conf.json"),
                 "the installer must not bundle the runtime"

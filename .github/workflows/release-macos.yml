@@ -475,6 +475,13 @@ jobs:
           path: src-tauri/resources/windows-signed-runtime.tar.gz
           key: signed-windows-runtime-v1-${{ steps.signed-runtime-key.outputs.sha }}
 
+      - name: Reuse a published signed Windows runtime
+        if: steps.signed-runtime-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/publish-windows-signed-runtime.sh reuse
+
       - name: Install Azure Artifact Signing CLI
         # Pinned on purpose: this binary runs with the signing secrets in env.
         # crates.io versions are immutable; bump by hand after reviewing the diff.
