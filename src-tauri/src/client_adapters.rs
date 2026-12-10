@@ -6562,10 +6562,28 @@ fn grok_proxy_table<'a>(config: &'a toml::Table, path: &str) -> Option<&'a toml:
 }
 
 fn grok_proxy_routes_match(config: &toml::Table) -> bool {
-    GROK_PROXY_KEYS.iter().all(|(path, key)| {
-        grok_proxy_table(config, path).and_then(|table| table.get(*key)?.as_str())
-            == Some(HEADROOM_GROK_PROXY_BASE_URL)
-    })
+    grok_unrouted(config).is_empty()
+}
+
+/// The routes `config` does not point at Headroom, each with why. Names only,
+/// never values: it goes into the refusal Sentry receives (RUST-T8 on 0.9.71
+/// refused a route with no clue which, or why).
+fn grok_unrouted(config: &toml::Table) -> Vec<String> {
+    GROK_PROXY_KEYS
+        .iter()
+        .filter_map(|(path, key)| {
+            let why = match grok_proxy_table(config, path).map(|table| table.get(*key)) {
+                None => "no table",
+                Some(None) => "no key",
+                Some(Some(value)) if value.as_str() == Some(HEADROOM_GROK_PROXY_BASE_URL) => {
+                    return None
+                }
+                Some(Some(value)) if value.is_str() => "another URL",
+                Some(Some(_)) => "not a string",
+            };
+            Some(format!("{path}.{key} ({why})"))
+        })
+        .collect()
 }
 
 /// A valid render can still edit a header-looking line in a multiline value
@@ -6664,10 +6682,12 @@ fn configure_grok_proxy_block() -> Result<(Vec<String>, Vec<String>)> {
             err.message()
         )
     })?;
-    if !grok_proxy_routes_match(&rendered) {
+    let unrouted = grok_unrouted(&rendered);
+    if !unrouted.is_empty() {
         anyhow::bail!(
-            "rendered {} could not safely redirect the Grok proxy routes; refusing to overwrite",
-            path.display()
+            "rendered {} could not safely redirect the Grok proxy routes ({}); refusing to overwrite",
+            path.display(),
+            unrouted.join(", ")
         );
     }
     let changed = grok_settings_changed(original, rendered);
@@ -18715,6 +18735,27 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:6767
         fs::write(&config, &already_routed).unwrap();
         assert!(super::disable_client_setup("grok_build").is_err());
         assert_eq!(fs::read_to_string(&config).unwrap(), already_routed);
+    }
+
+    #[test]
+    fn grok_unrouted_names_each_route_and_why_never_the_value() {
+        let config: toml::Table = "model = \"grok-4\"\n[endpoints]\ncli_chat_proxy_base_url = \"https://secret.example\"\n"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            super::grok_unrouted(&config),
+            [
+                "model.grok-build.base_url (no table)",
+                "endpoints.cli_chat_proxy_base_url (another URL)"
+            ]
+        );
+        let routed: toml::Table = format!(
+            "[model.grok-build]\nbase_url = \"{0}\"\n[endpoints]\ncli_chat_proxy_base_url = \"{0}\"\n",
+            super::HEADROOM_GROK_PROXY_BASE_URL
+        )
+        .parse()
+        .unwrap();
+        assert!(super::grok_unrouted(&routed).is_empty());
     }
 
     #[test]
