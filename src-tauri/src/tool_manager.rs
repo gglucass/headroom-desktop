@@ -14045,6 +14045,10 @@ where
             } else {
                 0
             };
+            // If a proxy keeps failing range requests before the body, give
+            // the last attempt a full GET. A cut body below can still keep
+            // its bytes for that attempt.
+            keep_partial &= attempt + 2 < MAX_ATTEMPTS;
             let mut request = client.get(url);
             if offset > 0 {
                 request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
@@ -26383,6 +26387,8 @@ Always run the linter first.
         "HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\n0123";
     const COMPLETE_DOWNLOAD: &str =
         "HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\n0123456789";
+    const UNAVAILABLE_DOWNLOAD: &str =
+        "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
 
     fn check_scripted_download<const N: usize>(
         responses: [&'static str; N],
@@ -26453,10 +26459,30 @@ Always run the linter first.
             [
                 CUT_DOWNLOAD,
                 "", // Disconnect before sending response headers.
-                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                UNAVAILABLE_DOWNLOAD,
                 COMPLETE_DOWNLOAD,
             ],
             [None, Some("bytes=4-"), Some("bytes=4-"), Some("bytes=4-")],
+        );
+    }
+
+    #[test]
+    fn a_download_tries_a_full_request_after_repeated_range_failures() {
+        check_scripted_download(
+            [
+                CUT_DOWNLOAD,
+                UNAVAILABLE_DOWNLOAD,
+                UNAVAILABLE_DOWNLOAD,
+                UNAVAILABLE_DOWNLOAD,
+                COMPLETE_DOWNLOAD,
+            ],
+            [
+                None,
+                Some("bytes=4-"),
+                Some("bytes=4-"),
+                Some("bytes=4-"),
+                None,
+            ],
         );
     }
 
