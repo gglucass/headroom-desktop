@@ -16214,9 +16214,9 @@ fn http_status_code_in(lower: &str) -> Option<u16> {
 /// SciPy files, customer report 2026-11-06). Kompress still loads, so nothing
 /// else reports it; this counts the machines that would need a signed runtime.
 fn report_sklearn_blocked(cause: &str) {
-    let cause: String = cause.trim().chars().take(300).collect();
+    let (kind, cause) = sklearn_block_summary(cause);
     sentry::with_scope(
-        |scope| scope.set_fingerprint(Some(["sklearn-blocked"].as_slice())),
+        |scope| scope.set_fingerprint(Some(["sklearn-blocked", kind].as_slice())),
         || {
             sentry::capture_message(
                 &format!("sklearn would not import, so Kompress loaded without it: {cause}"),
@@ -16225,6 +16225,28 @@ fn report_sklearn_blocked(cause: &str) {
         },
     );
     log::info!("sklearn would not import in the last backend: {cause}");
+}
+
+/// The fingerprint kind of a sklearn import failure, and its cause kept to
+/// ~1000 chars by cutting the middle: macOS dlopen names the reason after
+/// three long paths, and a 300-char head cut lost it on every Mac (RUST-VX,
+/// which also mixed Windows App Control and one host's broken bytecode).
+fn sklearn_block_summary(cause: &str) -> (&'static str, String) {
+    let cause = cause.trim();
+    let kind = if cause.contains("Application Control policy") {
+        "app-control"
+    } else if cause.contains("dlopen(") {
+        "dlopen"
+    } else {
+        "other"
+    };
+    let chars: Vec<char> = cause.chars().collect();
+    if chars.len() <= 1000 {
+        return (kind, cause.to_string());
+    }
+    let head: String = chars[..200].iter().collect();
+    let tail: String = chars[chars.len() - 800..].iter().collect();
+    (kind, format!("{head} ... {tail}"))
 }
 
 /// Report a direct-wheel download that fell back to the pip index.
@@ -20818,6 +20840,31 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
         assert!(out.contains("Collecting torch"), "{out}");
         assert!(out.contains("ERROR: No matching"), "{out}");
         assert!(!out.contains("Progress "), "{out}");
+    }
+
+    #[test]
+    fn sklearn_block_summary_keeps_the_dlopen_reason_and_splits_by_kind() {
+        let path = format!(
+            "~/Library/{}/sklearn/utils/_isfinite.cpython-312-darwin.so",
+            "x".repeat(300)
+        );
+        let cause = format!(
+            "ImportError: dlopen({path}, 0x0002): tried: '{path}' (no such file), '/System/Volumes/Preboot/Cryptexes/OS{path}' (no such file), '{path}' (library load disallowed by system policy)"
+        );
+        let (kind, text) = super::sklearn_block_summary(&cause);
+        assert_eq!(kind, "dlopen");
+        assert!(text.starts_with("ImportError: dlopen("), "{text}");
+        assert!(
+            text.ends_with("(library load disallowed by system policy)"),
+            "{text}"
+        );
+        assert!(text.chars().count() < 1010, "{}", text.chars().count());
+        let blocked = "ImportError: DLL load failed while importing _ckdtree: An Application Control policy has blocked this file.";
+        assert_eq!(
+            super::sklearn_block_summary(blocked),
+            ("app-control", blocked.to_string())
+        );
+        assert_eq!(super::sklearn_block_summary(" IndexError: x\n").0, "other");
     }
 
     #[test]
