@@ -13948,6 +13948,37 @@ fn download_progress_step(
     }
 }
 
+/// A 206 response is usable only if its single byte range starts where the
+/// staged file ends. A proxy can return a cached slice for a different offset.
+fn download_range_matches(response: &reqwest::blocking::Response, offset: u64) -> bool {
+    fn parse(value: &str) -> Option<(u64, u64)> {
+        let (unit, range) = value.split_once(' ')?;
+        let (bounds, total) = range.split_once('/')?;
+        let (start, end) = bounds.split_once('-')?;
+        let start = start.parse::<u64>().ok()?;
+        let end = end.parse::<u64>().ok()?.checked_add(1)?;
+        if !unit.eq_ignore_ascii_case("bytes")
+            || end <= start
+            || (total != "*" && total.parse::<u64>().ok()? < end)
+        {
+            return None;
+        }
+        Some((start, end))
+    }
+
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|header| parse(header.to_str().ok()?))
+        .is_some_and(|(start, end)| {
+            offset > 0
+                && start == offset
+                && response
+                    .content_length()
+                    .is_none_or(|len| len == end - start)
+        })
+}
+
 /// Download `url` to `destination` with an optional progress callback.
 ///
 /// The callback receives `(downloaded_bytes, total_bytes)` and is called at
@@ -14034,7 +14065,10 @@ where
                 .with_context(|| format!("downloading {}", url))?;
 
             let mut hasher = Sha256::new();
-            let resumed = offset > 0 && response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+            let resumed = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+            if resumed && !download_range_matches(&response, offset) {
+                bail!("unexpected Content-Range downloading {url} at byte {offset}");
+            }
             let mut file = if resumed {
                 std::io::copy(
                     &mut std::fs::File::open(&tmp_path)
@@ -26423,6 +26457,19 @@ Always run the linter first.
                 COMPLETE_DOWNLOAD,
             ],
             [None, Some("bytes=4-"), Some("bytes=4-"), Some("bytes=4-")],
+        );
+    }
+
+    #[test]
+    fn a_download_restarts_after_a_misaligned_range_response() {
+        check_scripted_download(
+            [
+                CUT_DOWNLOAD,
+                // This reply starts at byte 2 instead of byte 4 and is itself cut short.
+                "HTTP/1.1 206 Partial Content\r\ncontent-length: 8\r\ncontent-range: bytes 2-9/10\r\nconnection: close\r\n\r\n23",
+                COMPLETE_DOWNLOAD,
+            ],
+            [None, Some("bytes=4-"), None],
         );
     }
 
