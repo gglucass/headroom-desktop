@@ -10078,11 +10078,15 @@ fn learn_failure_is_agent_cli_outdated(text: &str) -> bool {
 /// `~/.codex/ollama-launch-models.json` without a field Codex now requires),
 /// or a `~/.codex/config.toml` whose values Codex's schema rejects (RUST-TB:
 /// a root key appended under a trailing `[features]` table).
+/// Also Codex's own Windows sandbox refusing to start a session ("elevated
+/// Windows sandbox requires effective `:root` read access", openai/codex#46114,
+/// a Codex bug Headroom cannot fix from its side).
 /// Every `codex exec` on the machine fails the same way until the user fixes
 /// that file, and the failure tail shown in the app already names it.
 fn learn_failure_is_agent_config_broken(text: &str) -> bool {
     text.contains("failed to parse model_catalog_json")
         || text.contains("Error loading config.toml")
+        || text.contains("windows sandbox failed:")
 }
 
 /// The agent's Windows launcher points at a program that is not there: npm's
@@ -18205,6 +18209,10 @@ Some unrelated content.
         // RUST-TB verbatim: our compact tip's line appended under `[features]`.
         assert!(learn_failure_is_agent_config_broken(
             "LLM analysis failed: `codex exec --skip-git-repo-check -c features.unbounded_connection_retries=false` failed (exit 1):\nError loading config.toml: invalid type: integer `150000`, expected a boolean\nin `features`\n"
+        ));
+        // A customer 2026-12-10 verbatim (Windows 11, wheel 0.45.0): openai/codex#46114.
+        assert!(learn_failure_is_agent_config_broken(
+            "LLM analysis failed: `codex exec --skip-git-repo-check -c features.unbounded_connection_retries=false` failed (exit 1): Reading prompt from stdin... 2026-12-10T22:31:52.170841Z ERROR codex_core::session: Failed to create session: failed to load AGENTS.md instructions for environment `local`: fs sandbox helper failed with status exit code: 1: windows sandbox failed: elevated Windows sandbox requires effective `:root` read access"
         ));
         assert!(!learn_failure_is_agent_config_broken(
             "LLM analysis failed: `codex exec` failed (exit 1):\nError: stream disconnected\n"
