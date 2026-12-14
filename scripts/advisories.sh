@@ -64,6 +64,16 @@ python() {
   #   for cp310) plus price-map churn that feeds savings. Accepted by Garm
   #   2026-10-28. Drop with the locks' move to >=1.95; revisit when litellm
   #   ships a clean py3 wheel or headroom imports litellm.proxy.
+  # - PYSEC-2026-4403/4405/4406 (orjson 3.11.9, every lock: loads() key
+  #   hash collisions, loads() of a released memoryview, dumps() of nested
+  #   arrays overflowing the buffer). No fixed orjson exists (every release
+  #   through 3.13.0 is affected, disclosed 2026-12-10). headroom never calls
+  #   orjson (cli/proxy.py only find_spec()s it); every loads/dumps call in
+  #   the runtime is in litellm/proxy/* request handlers and proxy_server's
+  #   stream serializer, a server headroom never starts; the loaded backend
+  #   imports none of those modules, and fastapi.responses only refers to it
+  #   for ORJSONResponse, which headroom does not use. Drop with the bump to
+  #   the first fixed orjson.
   local py pa targets target status=0
   # The submodule: the repo's own packaging/ dir imports as an empty namespace package.
   if python3 -c 'import packaging.requirements' 2>/dev/null; then py=(python3); else py=(uvx --with packaging python); fi
@@ -79,7 +89,10 @@ python() {
       --ignore-vuln PYSEC-2026-3553 \
       --ignore-vuln PYSEC-2026-3554 \
       --ignore-vuln GHSA-xmj3-9gf7-h52w \
-      --ignore-vuln GHSA-g5ff-637f-6q2m || status=1
+      --ignore-vuln GHSA-g5ff-637f-6q2m \
+      --ignore-vuln PYSEC-2026-4403 \
+      --ignore-vuln PYSEC-2026-4405 \
+      --ignore-vuln PYSEC-2026-4406 || status=1
   done
   rm -rf "$targets"
   return "$status"
