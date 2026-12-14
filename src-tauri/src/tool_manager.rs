@@ -3043,14 +3043,14 @@ pub struct ToolManager {
     signed_swap_deferred: Arc<AtomicBool>,
 }
 
-/// The signed runtime swap stopped before it changed the live runtime,
-/// because a running process kept it from being moved aside.
+/// A denied move or cleanup blocked the signed runtime swap before it
+/// published the new runtime. Windows may refuse either while a file is open.
 #[derive(Debug)]
-struct LiveRuntimeInUse;
+struct SignedRuntimeSwapBlocked;
 
-impl std::fmt::Display for LiveRuntimeInUse {
+impl std::fmt::Display for SignedRuntimeSwapBlocked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the installed runtime is in use")
+        f.write_str("access denied during the signed runtime swap")
     }
 }
 
@@ -3739,6 +3739,14 @@ impl ToolManager {
     /// ended with the runtime gone (AV killed `headroom mcp install` with exit
     /// 0x4B494C4C, "KILL", 10s earlier) and the event could not say which file.
     pub fn missing_runtime_marker(&self) -> Option<&'static str> {
+        self.missing_runtime_file().or_else(|| {
+            signed_windows_runtime_generation()
+                .filter(|generation| !self.signed_runtime_generation_matches(generation))
+                .map(|_| "signed Windows runtime")
+        })
+    }
+
+    fn missing_runtime_file(&self) -> Option<&'static str> {
         // The base interpreter counts too, not just the venv. A venv's
         // `Scripts/python.exe` is a redirector stub that execs the interpreter
         // recorded in `pyvenv.cfg`; deleting `runtime/python` (AV quarantine,
@@ -3765,10 +3773,6 @@ impl ToolManager {
             Some("base interpreter or its stdlib")
         } else if !self.runtime.venv_dir.join("pyvenv.cfg").exists() {
             Some("pyvenv.cfg")
-        } else if signed_windows_runtime_generation()
-            .is_some_and(|generation| !self.signed_runtime_generation_matches(&generation))
-        {
-            Some("signed Windows runtime")
         } else {
             None
         }
@@ -5839,9 +5843,7 @@ impl ToolManager {
     {
         if signed_windows_runtime_sha().is_some() {
             if let Err(err) = self.install_signed_windows_runtime(progress) {
-                if err.downcast_ref::<LiveRuntimeInUse>().is_none()
-                    || !self.defer_signed_runtime_swap(&err)
-                {
+                if !self.defer_signed_runtime_swap(&err) {
                     return Err(err);
                 }
             }
@@ -5964,18 +5966,17 @@ impl ToolManager {
             .join(format!("windows-signed-runtime-{sha}.tar.gz"))
     }
 
-    /// RUST-A8: a process running from the live runtime (the VS Code
-    /// wrapper, an MCP server; on Windows on Arm any x64 one) kept the swap
-    /// from moving it aside, and stopping it could end the user's session.
-    /// Runs the runtime that is there until a later launch swaps, unless it
-    /// is missing something besides the new signature.
+    /// RUST-A8: keep serving from an intact runtime if a locked file blocks
+    /// a swap. A later launch can retry after the lock is released.
     fn defer_signed_runtime_swap(&self, err: &anyhow::Error) -> bool {
-        self.signed_swap_deferred.store(true, Ordering::Release);
-        if let Some(missing) = self.missing_runtime_marker() {
-            self.signed_swap_deferred.store(false, Ordering::Release);
+        if !err.is::<SignedRuntimeSwapBlocked>() {
+            return false;
+        }
+        if let Some(missing) = self.missing_runtime_file() {
             log::info!("signed runtime swap not deferred: {missing} is missing");
             return false;
         }
+        self.signed_swap_deferred.store(true, Ordering::Release);
         log::info!("signed runtime swap deferred to a later launch: {err:#}");
         // Info, own issue: a host that never gets to swap shows up here.
         sentry::with_scope(
@@ -6060,12 +6061,7 @@ impl ToolManager {
         );
         crate::client_adapters::atomic_write(&staging.join("venv/pyvenv.cfg"), pyvenv.as_bytes())?;
 
-        crate::state::kill_venv_lock_holders(&self.runtime.venv_dir);
         let marker = self.runtime.runtime_dir.join("SIGNED_RUNTIME_GENERATION");
-        if marker.exists() {
-            std::fs::remove_file(&marker)
-                .with_context(|| format!("removing {}", marker.display()))?;
-        }
         let old_python = self.runtime.runtime_dir.join("python.signed-backup");
         let old_venv = self.runtime.runtime_dir.join("venv.signed-backup");
         // A dir cannot be renamed or removed while a process runs from it, and
@@ -6092,13 +6088,13 @@ impl ToolManager {
         ] {
             if backup.exists() {
                 if live.exists() {
-                    if let Err(err) = Self::retry_fs("clearing old runtime backup", || {
-                        clear_stale_runtime_backup(backup)
+                    if let Err(err) = signed_runtime_swap_step("clearing old", backup, || {
+                        Self::retry_fs("clearing old runtime backup", || {
+                            clear_stale_runtime_backup(backup)
+                        })
                     }) {
                         // RUST-A8 on 0.9.69: a stale backup refused removal
                         // on every launch, and nothing said what held it.
-                        let err = anyhow::Error::new(err)
-                            .context(format!("clearing old {}", backup.display()));
                         let interpreter = if backup == &old_python {
                             backup.join("python.exe")
                         } else {
@@ -6115,14 +6111,21 @@ impl ToolManager {
                 }
             }
         }
+        crate::state::kill_venv_lock_holders(&self.runtime.venv_dir);
+        if marker.exists() {
+            std::fs::remove_file(&marker)
+                .with_context(|| format!("removing {}", marker.display()))?;
+        }
         for (live, backup) in [
             (&self.runtime.python_dir, &old_python),
             (&self.runtime.venv_dir, &old_venv),
         ] {
             if live.exists() {
-                if let Err(err) = Self::retry_fs("backing up previous runtime", || {
-                    // direct-write: atomically move a Headroom-owned runtime directory for rollback.
-                    std::fs::rename(live, backup)
+                if let Err(err) = signed_runtime_swap_step("backing up previous", live, || {
+                    Self::retry_fs("backing up previous runtime", || {
+                        // direct-write: atomically move a Headroom-owned runtime directory for rollback.
+                        std::fs::rename(live, backup)
+                    })
                 }) {
                     for (path, old) in [
                         (&self.runtime.python_dir, &old_python),
@@ -6133,14 +6136,12 @@ impl ToolManager {
                             let _ = std::fs::rename(old, path);
                         }
                     }
-                    let err = anyhow::Error::new(err)
-                        .context(format!("backing up previous {}", live.display()));
                     let interpreter = if *live == self.runtime.python_dir {
                         self.runtime.standalone_python()
                     } else {
                         self.runtime.managed_python()
                     };
-                    return Err(held_by(err, interpreter).context(LiveRuntimeInUse));
+                    return Err(held_by(err, interpreter));
                 }
             }
         }
@@ -6221,6 +6222,7 @@ impl ToolManager {
         let generation = signed_windows_runtime_generation()
             .context("signed Windows runtime has no pinned generation")?;
         crate::client_adapters::atomic_write(&marker, generation.as_bytes())?;
+        self.signed_swap_deferred.store(false, Ordering::Release);
         let _ = std::fs::remove_dir_all(&staging);
         for backup in [&old_python, &old_venv] {
             let _ = std::fs::remove_dir_all(backup);
@@ -16691,6 +16693,22 @@ fn sharing_violation_holders(evidence: &str) -> Option<String> {
 
 const PARKED_BACKUP_MARK: &str = ".stale-";
 
+fn signed_runtime_swap_step(
+    action: &str,
+    path: &Path,
+    step: impl FnOnce() -> std::io::Result<()>,
+) -> Result<()> {
+    step().map_err(|err| {
+        let denied = crate::client_adapters::is_transient_denied(&err);
+        let err = anyhow::Error::new(err).context(format!("{action} {}", path.display()));
+        if denied {
+            err.context(SignedRuntimeSwapBlocked)
+        } else {
+            err
+        }
+    })
+}
+
 /// Removes a stale signed-runtime backup, or parks it under a unique name when
 /// a process still running from it keeps its exe undeletable (RUST-A8/FZ on
 /// 0.9.70: one held backup failed every install until VS Code closed). The
@@ -24763,11 +24781,14 @@ Always run the linter first.
     }
 
     #[test]
-    fn a_held_live_runtime_defers_the_signed_swap_only_while_it_still_works() {
+    fn a_locked_signed_runtime_backup_defers_the_swap_only_while_the_runtime_works() {
         let (root, runtime, manager) = seed_test_runtime("signed-swap-deferred");
         let generation = "2:python-sha:wheel-sha:lock-sha";
-        let held =
-            anyhow::anyhow!("Access is denied. (os error 5)").context(super::LiveRuntimeInUse);
+        let backup = runtime.runtime_dir.join("python.signed-backup");
+        let held = super::signed_runtime_swap_step("clearing old", &backup, || {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        })
+        .unwrap_err();
         fs::write(runtime.ready_flag(), b"").unwrap();
         assert!(
             !manager.defer_signed_runtime_swap(&held),
@@ -24782,7 +24803,14 @@ Always run the linter first.
         seed_stdlib_landmark(&runtime);
         fs::write(runtime.venv_dir.join("pyvenv.cfg"), b"").unwrap();
         assert!(manager.runtime_recovery_needed(Some(generation)));
-        assert!(held.downcast_ref::<super::LiveRuntimeInUse>().is_some());
+
+        let damaged = super::signed_runtime_swap_step("clearing old", &backup, || {
+            Err(std::io::Error::other("filesystem I/O failed"))
+        })
+        .unwrap_err();
+        assert!(!manager.defer_signed_runtime_swap(&damaged));
+        assert!(manager.runtime_recovery_needed(Some(generation)));
+
         assert!(manager.defer_signed_runtime_swap(&held));
         assert!(
             !manager.runtime_recovery_needed(Some(generation)),
