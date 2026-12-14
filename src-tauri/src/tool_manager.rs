@@ -2118,7 +2118,7 @@ fn receipt_requires_atomic_rebuild(previous_version: &str) -> bool {
     }
 }
 const RTK_VERSION: &str = "1.2.0";
-const MARKITDOWN_PINNED_VERSION: &str = "0.1.9";
+const MARKITDOWN_PINNED_VERSION: &str = "0.1.10";
 const SERENA_PINNED_VERSION: &str =
     serena_pinned_version(cfg!(all(target_os = "macos", target_arch = "x86_64")));
 
