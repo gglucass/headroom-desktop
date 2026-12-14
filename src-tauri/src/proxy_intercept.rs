@@ -4915,18 +4915,6 @@ async fn forward_direct_with_optional_body_permit(
         return;
     }
 
-    // An `Expect: 100-continue` client holds the body back until it sees the
-    // interim response — without this it deadlocks against our body read
-    // below until one side times out.
-    if header_value("expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
-        && client
-            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-            .await
-            .is_err()
-    {
-        return;
-    }
-
     // Cap the client-declared body before it sizes the allocation below.
     if parsed.content_length.is_some_and(|n| n > MAX_DIRECT_BODY) {
         // Anthropic's Messages endpoint has a 32 MB cap (RUST-YQ). Other
@@ -4945,7 +4933,7 @@ async fn forward_direct_with_optional_body_permit(
             let _ = client
                 .write_all(
                     format!(
-                        "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{TOO_LARGE}",
+                        "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{TOO_LARGE}",
                         TOO_LARGE.len()
                     )
                     .as_bytes(),
@@ -4959,9 +4947,20 @@ async fn forward_direct_with_optional_body_permit(
             };
             report_headroom_body_limit(client_kind, "intercept", 413, parsed.content_length);
             let _ = client
-                .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n")
+                .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await;
         }
+        return;
+    }
+
+    // Invite the upload only after accepting the declared size. A client
+    // waiting for Continue can otherwise start sending a body we're closing on.
+    if header_value("expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+        && client
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .is_err()
+    {
         return;
     }
 
@@ -10884,8 +10883,9 @@ mod tests {
                 Some("other"),
             ),
         ] {
-            let head =
-                format!("POST {path} HTTP/1.1\r\n{headers}Content-Length: 171349377\r\n\r\n");
+            let head = format!(
+                "POST {path} HTTP/1.1\r\n{headers}Content-Length: 171349377\r\nExpect: 100-continue\r\n\r\n"
+            );
             super::HEADROOM_BODY_LIMIT_LAST_REPORTED.store(0, Ordering::Relaxed);
             capture.0.lock().clear();
             let hub = Arc::new(sentry::Hub::new(
@@ -10905,7 +10905,9 @@ mod tests {
             let mut response = Vec::new();
             client.read_to_end(&mut response).await.unwrap();
             let response = String::from_utf8(response).unwrap();
+            // The final refusal must arrive before the client starts uploading.
             assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+            assert!(response.contains("\r\nConnection: close\r\n"), "{response}");
             assert_eq!(
                 response.contains("\"request_too_large\""),
                 reported_client.is_none(),
