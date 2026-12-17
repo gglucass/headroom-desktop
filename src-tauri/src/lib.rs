@@ -8472,9 +8472,13 @@ pub fn run() {
         let has_display =
             std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok();
         if !has_display {
-            log::error!(
-                "Headroom requires a graphical display. Set DISPLAY or WAYLAND_DISPLAY before launching."
-            );
+            // A launch from a headless shell (RUST-MN: SSH into a cloud box) is
+            // the user's setup, not a bug: say so on the terminal that started
+            // us, keep it out of Sentry. The file log alone told them nothing.
+            let msg = "Headroom requires a graphical display. Set DISPLAY or WAYLAND_DISPLAY before launching.";
+            let _ =
+                std::io::Write::write_all(&mut std::io::stderr(), format!("{msg}\n").as_bytes());
+            log::info!("{msg}");
             std::process::exit(1);
         }
     }
