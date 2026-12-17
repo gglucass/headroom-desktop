@@ -11327,14 +11327,19 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         tray_builder = tray_builder.menu(&menu);
     }
 
-    // tray-icon writes its icon to $XDG_RUNTIME_DIR/tray-icon, else
-    // /tmp/tray-icon, and a folder another user owns refuses it (RUST-YS:
-    // EACCES panicked setup). Run without a tray, as when no AppIndicator
-    // library is installed.
+    // tray-icon uses File::create on predictable PNG names, including on
+    // every icon update. Its /tmp/tray-icon fallback can belong to another
+    // user (RUST-YS) or contain links to files we must never truncate.
     #[cfg(target_os = "linux")]
-    if let Err(err) = tray_builder.build(app) {
-        log::info!("tray: could not create the tray icon ({err}); running without a tray icon");
-        return Ok(());
+    {
+        let Some(base) = dirs::runtime_dir().or_else(dirs::cache_dir) else {
+            log::info!("tray: no per-user icon directory; running without a tray icon");
+            return Ok(());
+        };
+        let tray_builder = tray_builder.temp_dir_path(base.join("Headroom/tray-icon"));
+        if let Err(err) = tray_builder.build(app) {
+            log::info!("tray: could not create the tray icon ({err}); running without a tray icon");
+        }
     }
     #[cfg(not(target_os = "linux"))]
     tray_builder.build(app)?;
@@ -14091,6 +14096,27 @@ mod tests {
                     .contains("Set DISPLAY or WAYLAND_DISPLAY"));
             }
         }
+    }
+
+    // The builder hides its path and building it requires a live GTK loop.
+    // Pin the override at the call site so it cannot silently fall back to
+    // the shared temporary directory on machines without XDG_RUNTIME_DIR.
+    #[test]
+    fn linux_tray_never_builds_in_the_shared_temp_directory() {
+        let source = include_str!("lib.rs").replace('\r', "");
+        let (_, setup) = source.split_once("\nfn setup_tray(").unwrap();
+        let (setup, _) = setup.split_once("\n}").unwrap();
+        let (linux, _) = setup
+            .split_once("#[cfg(not(target_os = \"linux\"))]")
+            .unwrap();
+        let (selection, build) = linux
+            .split_once("tray_builder.temp_dir_path(base.join(")
+            .expect("per-user icon path");
+        let (_, missing) = selection
+            .split_once("let Some(base) = dirs::runtime_dir().or_else(dirs::cache_dir) else")
+            .expect("per-user base or skip the tray");
+        assert!(missing.contains("return Ok(());"));
+        assert!(build.contains("if let Err(err) = tray_builder.build(app)"));
     }
 
     #[cfg(unix)]
