@@ -11313,6 +11313,16 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         tray_builder = tray_builder.menu(&menu);
     }
 
+    // tray-icon writes its icon to $XDG_RUNTIME_DIR/tray-icon, else
+    // /tmp/tray-icon, and a folder another user owns refuses it (RUST-YS:
+    // EACCES panicked setup). Run without a tray, as when no AppIndicator
+    // library is installed.
+    #[cfg(target_os = "linux")]
+    if let Err(err) = tray_builder.build(app) {
+        log::info!("tray: could not create the tray icon ({err}); running without a tray icon");
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
     tray_builder.build(app)?;
 
     Ok(())
