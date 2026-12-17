@@ -11529,7 +11529,23 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
             let visual =
                 debounced_tray_runtime_visual(raw_visual, last_non_booting, &mut unhealthy_streak);
 
-            if let Some(tray) = app.tray_by_id("headroom-tray") {
+            // The Linux tray is optional. Losing it must not also silence
+            // the only notification when a tool stops routing through us.
+            if visual == TrayRuntimeVisual::Disconnected
+                && disconnect_notice_due(last_non_booting)
+                && !SHUTTING_DOWN.load(Ordering::Acquire)
+            {
+                let _ = show_notification_impl(
+                    &app,
+                    "Headroom",
+                    "Your coding tools were disconnected. Open Headroom to reconnect them.",
+                    Some("connectors".into()),
+                );
+            }
+
+            let tray = app.tray_by_id("headroom-tray");
+            let has_tray = tray.is_some();
+            if let Some(tray) = tray {
                 let today = {
                     let savings_state: tauri::State<'_, TraySessionSavings> = app.state();
                     let today = *savings_state.0.lock();
@@ -11619,7 +11635,6 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                         let _ = tray.set_icon(Some(icon));
                         icon_changed = true;
                         frame_index = (frame_index + 1) % icons.booting_frames.len();
-                        last_non_booting = Some(TrayRuntimeVisual::Booting);
                     }
                     TrayRuntimeVisual::Running => {
                         let dollars = {
@@ -11666,7 +11681,6 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                                 new_rgba, new_w, new_h,
                             )));
                             icon_changed = true;
-                            last_non_booting = Some(TrayRuntimeVisual::Running);
                             last_displayed_dollars = Some(dollars);
                         }
                         pulse_drawn_last_tick = pulse.is_some();
@@ -11675,14 +11689,12 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                         if last_non_booting != Some(TrayRuntimeVisual::Off) {
                             let _ = tray.set_icon(Some(icons.off.clone()));
                             icon_changed = true;
-                            last_non_booting = Some(TrayRuntimeVisual::Off);
                         }
                     }
                     TrayRuntimeVisual::Paused => {
                         if last_non_booting != Some(TrayRuntimeVisual::Paused) {
                             let _ = tray.set_icon(Some(icons.paused.clone()));
                             icon_changed = true;
-                            last_non_booting = Some(TrayRuntimeVisual::Paused);
                             last_displayed_dollars = None;
                         }
                     }
@@ -11691,7 +11703,6 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                         if last_non_booting != Some(TrayRuntimeVisual::Gated) {
                             let _ = tray.set_icon(Some(icons.paused.clone()));
                             icon_changed = true;
-                            last_non_booting = Some(TrayRuntimeVisual::Gated);
                             last_displayed_dollars = None;
                         }
                     }
@@ -11699,7 +11710,6 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                         if last_non_booting != Some(TrayRuntimeVisual::Unhealthy) {
                             let _ = tray.set_icon(Some(icons.off.clone()));
                             icon_changed = true;
-                            last_non_booting = Some(TrayRuntimeVisual::Unhealthy);
                             last_displayed_dollars = None;
                         }
                     }
@@ -11707,17 +11717,6 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                         if last_non_booting != Some(TrayRuntimeVisual::Disconnected) {
                             let _ = tray.set_icon(Some(icons.off.clone()));
                             icon_changed = true;
-                            // Only notify when transitioning from a healthy running
-                            // state — not on first boot or from other non-running states.
-                            if disconnect_notice_due(last_non_booting) {
-                                let _ = show_notification_impl(
-                                    &app,
-                                    "Headroom",
-                                    "Your coding tools were disconnected. Open Headroom to reconnect them.",
-                                    Some("connectors".into()),
-                                );
-                            }
-                            last_non_booting = Some(TrayRuntimeVisual::Disconnected);
                             last_displayed_dollars = None;
                         }
                     }
@@ -11739,14 +11738,16 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                         Err(err) => log::warn!("tray: set_tooltip failed: {err}"),
                     }
                 }
-            } else {
-                break;
             }
+            last_non_booting = Some(visual);
 
             // Only transitional states need quick polling. In steady state the
             // tray icon is unchanged, and `runtime_status()` is one of the few
             // always-on paths that can still hit the local proxy / filesystem.
-            let sleep = if pulse_drawn_last_tick {
+            let sleep = if !has_tray {
+                // No icon to animate while booting.
+                std::time::Duration::from_secs(5)
+            } else if pulse_drawn_last_tick {
                 // Mid-blip: the next frame (or the plain icon) is due now.
                 std::time::Duration::from_millis(160)
             } else {
@@ -14218,6 +14219,26 @@ mod tests {
             super::tray_raw_visual(&paused, true, || false),
             TrayRuntimeVisual::Paused
         );
+    }
+
+    #[test]
+    fn disconnect_monitor_survives_a_missing_tray() {
+        // The updater needs a running Tauri app. Check the loop wiring as
+        // well as the edge trigger: a missing tray used to end the thread.
+        let source = include_str!("lib.rs").replace('\r', "");
+        let (_, updater) = source
+            .split_once("\nfn spawn_tray_runtime_icon_updater(")
+            .unwrap();
+        let (updater, _) = updater.split_once("\n}").unwrap();
+        let (monitor, icons) = updater.split_once("app.tray_by_id(").unwrap();
+        assert!(monitor.contains("disconnect_notice_due(last_non_booting)"));
+        assert!(monitor.contains("show_notification_impl("));
+        assert!(!icons.contains("break;"));
+        assert!(icons.contains("\n            last_non_booting = Some(visual);"));
+        assert!(!super::disconnect_notice_due(None));
+        assert!(!super::disconnect_notice_due(Some(
+            TrayRuntimeVisual::Disconnected
+        )));
     }
 
     #[test]
