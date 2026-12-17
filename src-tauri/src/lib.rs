@@ -8389,6 +8389,27 @@ fn webview_lockfile_held(lockfile: &std::path::Path) -> bool {
         .is_err_and(|err| err.raw_os_error() == Some(32))
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn check_linux_display(
+    display: Option<std::ffi::OsString>,
+    wayland_display: Option<std::ffi::OsString>,
+    mut stderr: impl std::io::Write,
+) -> bool {
+    // Shells can export an empty DISPLAY. Passing that through to tao with
+    // no Wayland display makes GTK initialization panic on a headless host.
+    if display.is_some_and(|s| !s.is_empty()) || wayland_display.is_some_and(|s| !s.is_empty()) {
+        return true;
+    }
+
+    // A launch from a headless shell (RUST-MN: SSH into a cloud box) is
+    // the user's setup, not a bug. Say so on the terminal and keep it out of Sentry.
+    let msg =
+        "Headroom requires a graphical display. Set DISPLAY or WAYLAND_DISPLAY before launching.";
+    let _ = writeln!(stderr, "{msg}");
+    log::info!("{msg}");
+    false
+}
+
 pub fn run() {
     // The VS Code wrapper is a signed copy of this binary (claude_wrapper.rs):
     // it runs the Python wrapper and exits before anything of the app starts.
@@ -8468,19 +8489,12 @@ pub fn run() {
     }
 
     #[cfg(target_os = "linux")]
-    {
-        let has_display =
-            std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok();
-        if !has_display {
-            // A launch from a headless shell (RUST-MN: SSH into a cloud box) is
-            // the user's setup, not a bug: say so on the terminal that started
-            // us, keep it out of Sentry. The file log alone told them nothing.
-            let msg = "Headroom requires a graphical display. Set DISPLAY or WAYLAND_DISPLAY before launching.";
-            let _ =
-                std::io::Write::write_all(&mut std::io::stderr(), format!("{msg}\n").as_bytes());
-            log::info!("{msg}");
-            std::process::exit(1);
-        }
+    if !check_linux_display(
+        std::env::var_os("DISPLAY"),
+        std::env::var_os("WAYLAND_DISPLAY"),
+        std::io::stderr(),
+    ) {
+        std::process::exit(1);
     }
 
     // Raw pre-upgrade snapshot of the user-state files, before AppState::new
@@ -14050,6 +14064,33 @@ mod tests {
         let still_ignored = super::signal_is_ignored(libc::SIGUSR2);
         unsafe { libc::signal(libc::SIGUSR2, libc::SIG_DFL) };
         assert!(still_ignored, "an inherited SIG_IGN was replaced");
+    }
+
+    #[test]
+    fn linux_display_check_explains_empty_and_unset_displays() {
+        for (x11, wayland, expected) in [
+            (None, None, false),
+            (Some(""), None, false),
+            (None, Some(""), false),
+            (Some(""), Some(""), false),
+            (Some(":0"), Some(""), true),
+            (Some(""), Some("wayland-0"), true),
+        ] {
+            let mut stderr = Vec::new();
+            let configured = super::check_linux_display(
+                x11.map(Into::into),
+                wayland.map(Into::into),
+                &mut stderr,
+            );
+            assert_eq!(configured, expected, "X11={x11:?}, Wayland={wayland:?}");
+            if expected {
+                assert!(stderr.is_empty());
+            } else {
+                assert!(String::from_utf8(stderr)
+                    .unwrap()
+                    .contains("Set DISPLAY or WAYLAND_DISPLAY"));
+            }
+        }
     }
 
     #[cfg(unix)]
