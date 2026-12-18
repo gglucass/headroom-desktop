@@ -6256,9 +6256,16 @@ fn configure_codex_provider_block() -> Result<(Vec<String>, Vec<String>, Vec<Cod
 /// HEADROOM_BEACON: on by default upstream, and the MCP server reports to it
 /// (the proxy already runs with it off). HEADROOM_MCP_STATS: hides
 /// `headroom_stats`, whose figures are scoped differently from the app's
-/// savings; wheels before upstream #4954 ignore it.
-pub(crate) const MCP_PINNED_ENV: [(&str, &str); 2] =
-    [("HEADROOM_BEACON", "off"), ("HEADROOM_MCP_STATS", "off")];
+/// savings; wheels before upstream #4954 ignore it. OPENBLAS_NUM_THREADS:
+/// the `headroom` CLI imports numpy, whose OpenBLAS on Windows commits
+/// ~30 MB per CPU thread at import (numpy #13432), and every agent session
+/// starts its own server: ~600 MB each, 22 GB across 37 sessions on a
+/// customer's laptop (2026-12-17). The server does no BLAS work.
+pub(crate) const MCP_PINNED_ENV: [(&str, &str); 3] = [
+    ("HEADROOM_BEACON", "off"),
+    ("HEADROOM_MCP_STATS", "off"),
+    ("OPENBLAS_NUM_THREADS", "1"),
+];
 
 /// Rewrite the `command` of the `[mcp_servers.headroom]` table in
 /// `~/.codex/config.toml` to the absolute `entrypoint`. The upstream Python
