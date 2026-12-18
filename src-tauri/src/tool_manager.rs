@@ -6579,6 +6579,22 @@ impl ToolManager {
     /// `managed_venv_has_pip`, so the next launch treats it as absent and
     /// re-runs this whole function.
     fn create_managed_venv(&self) -> Result<()> {
+        // `venv` keeps an interpreter link that no longer resolves (it skips
+        // any existing symlink), so ensurepip below died with ENOENT on every
+        // attempt (RUST-YX). Dropping the dead links lets it write fresh ones.
+        let bin = self.runtime.venv_dir.join(bin_subdir());
+        for entry in std::fs::read_dir(&bin).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_name().to_string_lossy().starts_with("python") && !path.exists() {
+                log::info!(
+                    "[tool_manager] dropping dead venv interpreter link {} -> {:?}",
+                    path.display(),
+                    std::fs::read_link(&path).ok()
+                );
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+
         run_python_command(
             &self.runtime.standalone_python(),
             &[
@@ -6596,6 +6612,19 @@ impl ToolManager {
         // removal fails, the `pip --version` check below still decides.
         if let Err(err) = remove_venv_pip(&self.runtime.managed_python()) {
             log::info!("[tool_manager] could not clear the venv's old pip: {err:#}");
+        }
+
+        // If the link still dangles, the base went away under this install;
+        // say so instead of a bare ENOENT from the spawn below.
+        let python = self.runtime.managed_python();
+        if !python.exists() {
+            bail!(
+                "{} does not resolve after creating the virtualenv (links to {:?}; base \
+                 interpreter present: {})",
+                python.display(),
+                std::fs::read_link(&python).ok(),
+                self.runtime.standalone_python().exists()
+            );
         }
 
         run_python_command(
@@ -25279,6 +25308,25 @@ Always run the linter first.
         );
         assert!(!super::lock_entries_named(lock, "pydantic-settings").is_empty());
         assert!(super::lock_entries_named(lock, "pydantic-extra").is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)] // exercises a fake shell-script binary; Windows cannot exec it
+    fn create_managed_venv_replaces_a_dead_interpreter_link() {
+        let (_root, runtime, manager) = seed_test_runtime("venv-dead-link");
+        // Like real venv: `ln -s` refuses to replace an existing (even dead) link.
+        write_executable(
+            &runtime.standalone_python(),
+            "#!/bin/sh\nif [ \"$1 $2\" = \"-m venv\" ]; then ln -s \"$0\" \"$4/bin/python3\"; fi\nexit 0\n",
+        );
+        let python = runtime.managed_python();
+        fs::create_dir_all(python.parent().unwrap()).expect("venv bin");
+        std::os::unix::fs::symlink("/nonexistent/python3", &python).expect("dead link");
+
+        manager
+            .create_managed_venv()
+            .expect("the dead link is replaced, so ensurepip can start");
+        assert!(python.exists(), "venv python resolves again");
     }
 
     #[test]
