@@ -8389,6 +8389,27 @@ fn webview_lockfile_held(lockfile: &std::path::Path) -> bool {
         .is_err_and(|err| err.raw_os_error() == Some(32))
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn check_linux_display(
+    display: Option<std::ffi::OsString>,
+    wayland_display: Option<std::ffi::OsString>,
+    mut stderr: impl std::io::Write,
+) -> bool {
+    // Shells can export an empty DISPLAY. Passing that through to tao with
+    // no Wayland display makes GTK initialization panic on a headless host.
+    if display.is_some_and(|s| !s.is_empty()) || wayland_display.is_some_and(|s| !s.is_empty()) {
+        return true;
+    }
+
+    // A launch from a headless shell (RUST-MN: SSH into a cloud box) is
+    // the user's setup, not a bug. Say so on the terminal and keep it out of Sentry.
+    let msg =
+        "Headroom requires a graphical display. Set DISPLAY or WAYLAND_DISPLAY before launching.";
+    let _ = writeln!(stderr, "{msg}");
+    log::info!("{msg}");
+    false
+}
+
 pub fn run() {
     // The VS Code wrapper is a signed copy of this binary (claude_wrapper.rs):
     // it runs the Python wrapper and exits before anything of the app starts.
@@ -8468,15 +8489,12 @@ pub fn run() {
     }
 
     #[cfg(target_os = "linux")]
-    {
-        let has_display =
-            std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok();
-        if !has_display {
-            log::error!(
-                "Headroom requires a graphical display. Set DISPLAY or WAYLAND_DISPLAY before launching."
-            );
-            std::process::exit(1);
-        }
+    if !check_linux_display(
+        std::env::var_os("DISPLAY"),
+        std::env::var_os("WAYLAND_DISPLAY"),
+        std::io::stderr(),
+    ) {
+        std::process::exit(1);
     }
 
     // Raw pre-upgrade snapshot of the user-state files, before AppState::new
@@ -10078,11 +10096,15 @@ fn learn_failure_is_agent_cli_outdated(text: &str) -> bool {
 /// `~/.codex/ollama-launch-models.json` without a field Codex now requires),
 /// or a `~/.codex/config.toml` whose values Codex's schema rejects (RUST-TB:
 /// a root key appended under a trailing `[features]` table).
+/// Also Codex's own Windows sandbox refusing to start a session ("elevated
+/// Windows sandbox requires effective `:root` read access", openai/codex#46114,
+/// a Codex bug Headroom cannot fix from its side).
 /// Every `codex exec` on the machine fails the same way until the user fixes
 /// that file, and the failure tail shown in the app already names it.
 fn learn_failure_is_agent_config_broken(text: &str) -> bool {
     text.contains("failed to parse model_catalog_json")
         || text.contains("Error loading config.toml")
+        || text.contains("windows sandbox failed:")
 }
 
 /// The agent's Windows launcher points at a program that is not there: npm's
@@ -11305,6 +11327,21 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         tray_builder = tray_builder.menu(&menu);
     }
 
+    // tray-icon uses File::create on predictable PNG names, including on
+    // every icon update. Its /tmp/tray-icon fallback can belong to another
+    // user (RUST-YS) or contain links to files we must never truncate.
+    #[cfg(target_os = "linux")]
+    {
+        let Some(base) = dirs::runtime_dir().or_else(dirs::cache_dir) else {
+            log::info!("tray: no per-user icon directory; running without a tray icon");
+            return Ok(());
+        };
+        let tray_builder = tray_builder.temp_dir_path(base.join("Headroom/tray-icon"));
+        if let Err(err) = tray_builder.build(app) {
+            log::info!("tray: could not create the tray icon ({err}); running without a tray icon");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
     tray_builder.build(app)?;
 
     Ok(())
@@ -11492,7 +11529,23 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
             let visual =
                 debounced_tray_runtime_visual(raw_visual, last_non_booting, &mut unhealthy_streak);
 
-            if let Some(tray) = app.tray_by_id("headroom-tray") {
+            // The Linux tray is optional. Losing it must not also silence
+            // the only notification when a tool stops routing through us.
+            if visual == TrayRuntimeVisual::Disconnected
+                && disconnect_notice_due(last_non_booting)
+                && !SHUTTING_DOWN.load(Ordering::Acquire)
+            {
+                let _ = show_notification_impl(
+                    &app,
+                    "Headroom",
+                    "Your coding tools were disconnected. Open Headroom to reconnect them.",
+                    Some("connectors".into()),
+                );
+            }
+
+            let tray = app.tray_by_id("headroom-tray");
+            let has_tray = tray.is_some();
+            if let Some(tray) = tray {
                 let today = {
                     let savings_state: tauri::State<'_, TraySessionSavings> = app.state();
                     let today = *savings_state.0.lock();
@@ -11582,7 +11635,6 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                         let _ = tray.set_icon(Some(icon));
                         icon_changed = true;
                         frame_index = (frame_index + 1) % icons.booting_frames.len();
-                        last_non_booting = Some(TrayRuntimeVisual::Booting);
                     }
                     TrayRuntimeVisual::Running => {
                         let dollars = {
@@ -11629,7 +11681,6 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                                 new_rgba, new_w, new_h,
                             )));
                             icon_changed = true;
-                            last_non_booting = Some(TrayRuntimeVisual::Running);
                             last_displayed_dollars = Some(dollars);
                         }
                         pulse_drawn_last_tick = pulse.is_some();
@@ -11638,14 +11689,12 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                         if last_non_booting != Some(TrayRuntimeVisual::Off) {
                             let _ = tray.set_icon(Some(icons.off.clone()));
                             icon_changed = true;
-                            last_non_booting = Some(TrayRuntimeVisual::Off);
                         }
                     }
                     TrayRuntimeVisual::Paused => {
                         if last_non_booting != Some(TrayRuntimeVisual::Paused) {
                             let _ = tray.set_icon(Some(icons.paused.clone()));
                             icon_changed = true;
-                            last_non_booting = Some(TrayRuntimeVisual::Paused);
                             last_displayed_dollars = None;
                         }
                     }
@@ -11654,7 +11703,6 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                         if last_non_booting != Some(TrayRuntimeVisual::Gated) {
                             let _ = tray.set_icon(Some(icons.paused.clone()));
                             icon_changed = true;
-                            last_non_booting = Some(TrayRuntimeVisual::Gated);
                             last_displayed_dollars = None;
                         }
                     }
@@ -11662,7 +11710,6 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                         if last_non_booting != Some(TrayRuntimeVisual::Unhealthy) {
                             let _ = tray.set_icon(Some(icons.off.clone()));
                             icon_changed = true;
-                            last_non_booting = Some(TrayRuntimeVisual::Unhealthy);
                             last_displayed_dollars = None;
                         }
                     }
@@ -11670,17 +11717,6 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                         if last_non_booting != Some(TrayRuntimeVisual::Disconnected) {
                             let _ = tray.set_icon(Some(icons.off.clone()));
                             icon_changed = true;
-                            // Only notify when transitioning from a healthy running
-                            // state — not on first boot or from other non-running states.
-                            if disconnect_notice_due(last_non_booting) {
-                                let _ = show_notification_impl(
-                                    &app,
-                                    "Headroom",
-                                    "Your coding tools were disconnected. Open Headroom to reconnect them.",
-                                    Some("connectors".into()),
-                                );
-                            }
-                            last_non_booting = Some(TrayRuntimeVisual::Disconnected);
                             last_displayed_dollars = None;
                         }
                     }
@@ -11702,14 +11738,16 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                         Err(err) => log::warn!("tray: set_tooltip failed: {err}"),
                     }
                 }
-            } else {
-                break;
             }
+            last_non_booting = Some(visual);
 
             // Only transitional states need quick polling. In steady state the
             // tray icon is unchanged, and `runtime_status()` is one of the few
             // always-on paths that can still hit the local proxy / filesystem.
-            let sleep = if pulse_drawn_last_tick {
+            let sleep = if !has_tray {
+                // No icon to animate while booting.
+                std::time::Duration::from_secs(5)
+            } else if pulse_drawn_last_tick {
                 // Mid-blip: the next frame (or the plain icon) is due now.
                 std::time::Duration::from_millis(160)
             } else {
@@ -14034,6 +14072,54 @@ mod tests {
         assert!(still_ignored, "an inherited SIG_IGN was replaced");
     }
 
+    #[test]
+    fn linux_display_check_explains_empty_and_unset_displays() {
+        for (x11, wayland, expected) in [
+            (None, None, false),
+            (Some(""), None, false),
+            (None, Some(""), false),
+            (Some(""), Some(""), false),
+            (Some(":0"), Some(""), true),
+            (Some(""), Some("wayland-0"), true),
+        ] {
+            let mut stderr = Vec::new();
+            let configured = super::check_linux_display(
+                x11.map(Into::into),
+                wayland.map(Into::into),
+                &mut stderr,
+            );
+            assert_eq!(configured, expected, "X11={x11:?}, Wayland={wayland:?}");
+            if expected {
+                assert!(stderr.is_empty());
+            } else {
+                assert!(String::from_utf8(stderr)
+                    .unwrap()
+                    .contains("Set DISPLAY or WAYLAND_DISPLAY"));
+            }
+        }
+    }
+
+    // The builder hides its path and building it requires a live GTK loop.
+    // Pin the override at the call site so it cannot silently fall back to
+    // the shared temporary directory on machines without XDG_RUNTIME_DIR.
+    #[test]
+    fn linux_tray_never_builds_in_the_shared_temp_directory() {
+        let source = include_str!("lib.rs").replace('\r', "");
+        let (_, setup) = source.split_once("\nfn setup_tray(").unwrap();
+        let (setup, _) = setup.split_once("\n}").unwrap();
+        let (linux, _) = setup
+            .split_once("#[cfg(not(target_os = \"linux\"))]")
+            .unwrap();
+        let (selection, build) = linux
+            .split_once("tray_builder.temp_dir_path(base.join(")
+            .expect("per-user icon path");
+        let (_, missing) = selection
+            .split_once("let Some(base) = dirs::runtime_dir().or_else(dirs::cache_dir) else")
+            .expect("per-user base or skip the tray");
+        assert!(missing.contains("return Ok(());"));
+        assert!(build.contains("if let Err(err) = tray_builder.build(app)"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn tray_library_probe_skips_a_missing_library() {
@@ -14133,6 +14219,26 @@ mod tests {
             super::tray_raw_visual(&paused, true, || false),
             TrayRuntimeVisual::Paused
         );
+    }
+
+    #[test]
+    fn disconnect_monitor_survives_a_missing_tray() {
+        // The updater needs a running Tauri app. Check the loop wiring as
+        // well as the edge trigger: a missing tray used to end the thread.
+        let source = include_str!("lib.rs").replace('\r', "");
+        let (_, updater) = source
+            .split_once("\nfn spawn_tray_runtime_icon_updater(")
+            .unwrap();
+        let (updater, _) = updater.split_once("\n}").unwrap();
+        let (monitor, icons) = updater.split_once("app.tray_by_id(").unwrap();
+        assert!(monitor.contains("disconnect_notice_due(last_non_booting)"));
+        assert!(monitor.contains("show_notification_impl("));
+        assert!(!icons.contains("break;"));
+        assert!(icons.contains("\n            last_non_booting = Some(visual);"));
+        assert!(!super::disconnect_notice_due(None));
+        assert!(!super::disconnect_notice_due(Some(
+            TrayRuntimeVisual::Disconnected
+        )));
     }
 
     #[test]
@@ -18205,6 +18311,10 @@ Some unrelated content.
         // RUST-TB verbatim: our compact tip's line appended under `[features]`.
         assert!(learn_failure_is_agent_config_broken(
             "LLM analysis failed: `codex exec --skip-git-repo-check -c features.unbounded_connection_retries=false` failed (exit 1):\nError loading config.toml: invalid type: integer `150000`, expected a boolean\nin `features`\n"
+        ));
+        // A customer 2026-12-10 verbatim (Windows 11, wheel 0.45.0): openai/codex#46114.
+        assert!(learn_failure_is_agent_config_broken(
+            "LLM analysis failed: `codex exec --skip-git-repo-check -c features.unbounded_connection_retries=false` failed (exit 1): Reading prompt from stdin... 2026-12-10T22:31:52.170841Z ERROR codex_core::session: Failed to create session: failed to load AGENTS.md instructions for environment `local`: fs sandbox helper failed with status exit code: 1: windows sandbox failed: elevated Windows sandbox requires effective `:root` read access"
         ));
         assert!(!learn_failure_is_agent_config_broken(
             "LLM analysis failed: `codex exec` failed (exit 1):\nError: stream disconnected\n"

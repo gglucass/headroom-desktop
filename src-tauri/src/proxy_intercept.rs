@@ -3353,7 +3353,12 @@ fn note_codex_prompt_outcome(
             }
             scope.set_tag("upstream_request_path", req_path);
             if let Some(traceback) = &backend_traceback {
-                scope.set_extra("backend_traceback", traceback.as_str().into());
+                // Under a key already in the project's safeFields: sent as
+                // `backend_traceback`, the server scrubber turned every 0.9.69
+                // event into [Filtered]. `newest_traceback` keeps only file
+                // basenames, functions and the exception class, so nothing
+                // here needs the scrubber.
+                scope.set_extra("stderr_tail_redacted", traceback.as_str().into());
             }
             if !error_body.is_empty() {
                 scope.set_tag("upstream_error_shape", codex_error_shape_tag(error_body));
@@ -4910,33 +4915,52 @@ async fn forward_direct_with_optional_body_permit(
         return;
     }
 
-    // An `Expect: 100-continue` client holds the body back until it sees the
-    // interim response — without this it deadlocks against our body read
-    // below until one side times out.
+    // Cap the client-declared body before it sizes the allocation below.
+    if parsed.content_length.is_some_and(|n| n > MAX_DIRECT_BODY) {
+        // Anthropic's Messages endpoint has a 32 MB cap (RUST-YQ). Other
+        // endpoints (including Message Batches) and custom upstreams can have
+        // higher limits, so on those routes this is Headroom's own refusal.
+        let anthropic_messages = url
+            .strip_prefix(ANTHROPIC_DIRECT_BASE)
+            .and_then(|path| path.split('?').next())
+            .is_some_and(|path| matches!(path, "/v1/messages" | "/v1/messages/count_tokens"));
+        if anthropic_messages {
+            log::info!(
+                "direct path refused a {} byte request over the body cap",
+                parsed.content_length.unwrap_or_default()
+            );
+            const TOO_LARGE: &str = r#"{"type":"error","error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}"#;
+            let _ = client
+                .write_all(
+                    format!(
+                        "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{TOO_LARGE}",
+                        TOO_LARGE.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        } else {
+            let client_kind = if plugin_route.is_none() && is_codex_request_head(&parsed) {
+                "codex"
+            } else {
+                "other"
+            };
+            report_headroom_body_limit(client_kind, "intercept", 413, parsed.content_length);
+            let _ = client
+                .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        }
+        return;
+    }
+
+    // Invite the upload only after accepting the declared size. A client
+    // waiting for Continue can otherwise start sending a body we're closing on.
     if header_value("expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
         && client
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
             .await
             .is_err()
     {
-        return;
-    }
-
-    // Cap the client-declared body before it sizes the allocation below.
-    if parsed.content_length.is_some_and(|n| n > MAX_DIRECT_BODY) {
-        report_headroom_body_limit(
-            if is_codex_request_head(&parsed) {
-                "codex"
-            } else {
-                "other"
-            },
-            "intercept",
-            413,
-            parsed.content_length,
-        );
-        let _ = client
-            .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n")
-            .await;
         return;
     }
 
@@ -10812,6 +10836,94 @@ mod tests {
         let event = capture.0.lock().take().expect("backend 413 Sentry event");
         assert_eq!(event.tags["body_limit_source"], "backend");
         assert_eq!(event.extra.get("request_bytes"), Some(&110_000_000.into()));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn direct_body_cap_reports_headrooms_own_refusals() {
+        use sentry::SentryFutureExt;
+        use std::sync::atomic::Ordering;
+
+        #[derive(Default)]
+        struct Capture(Mutex<Vec<sentry::protocol::Event<'static>>>);
+        impl sentry::Transport for Capture {
+            fn send_envelope(&self, envelope: sentry::Envelope) {
+                self.0.lock().extend(envelope.event().cloned());
+            }
+        }
+
+        // RUST-YQ: a 163 MiB Claude request on the direct path is past
+        // Anthropic's 32 MB cap, so it is the client's to see, not Sentry's.
+        let capture = Arc::new(Capture::default());
+        crate::upstream_override::publish(Default::default());
+        for (path, headers, upstream, reported_client) in [
+            (
+                "/v1/messages?beta=true",
+                "",
+                super::ANTHROPIC_DIRECT_BASE,
+                None,
+            ),
+            (
+                "/v1/responses",
+                "",
+                super::ANTHROPIC_DIRECT_BASE,
+                Some("codex"),
+            ),
+            ("/v1/messages", "", "http://127.0.0.1:9", Some("other")),
+            (
+                "/v1/messages/batches",
+                "",
+                super::ANTHROPIC_DIRECT_BASE,
+                Some("other"),
+            ),
+            (
+                "/v1/chat/completions",
+                "x-headroom-base-url: https://provider.example\r\n",
+                super::ANTHROPIC_DIRECT_BASE,
+                Some("other"),
+            ),
+        ] {
+            let head = format!(
+                "POST {path} HTTP/1.1\r\n{headers}Content-Length: 171349377\r\nExpect: 100-continue\r\n\r\n"
+            );
+            super::HEADROOM_BODY_LIMIT_LAST_REPORTED.store(0, Ordering::Relaxed);
+            capture.0.lock().clear();
+            let hub = Arc::new(sentry::Hub::new(
+                Some(Arc::new(sentry::Client::from(sentry::ClientOptions {
+                    dsn: Some("https://public@sentry.invalid/1".parse().unwrap()),
+                    transport: Some(Arc::new(capture.clone())),
+                    ..Default::default()
+                }))),
+                Arc::default(),
+            ));
+            let (intercept, intercept_addr) = bind_ephemeral().await;
+            let mut client = TcpStream::connect(intercept_addr).await.unwrap();
+            let (accepted, _) = intercept.accept().await.unwrap();
+            super::forward_direct_to_anthropic(accepted, head.into_bytes(), upstream)
+                .bind_hub(hub)
+                .await;
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            let response = String::from_utf8(response).unwrap();
+            // The final refusal must arrive before the client starts uploading.
+            assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+            assert!(response.contains("\r\nConnection: close\r\n"), "{response}");
+            assert_eq!(
+                response.contains("\"request_too_large\""),
+                reported_client.is_none(),
+                "{path} at {upstream}: {response}"
+            );
+            let events = capture.0.lock();
+            assert_eq!(events.len(), usize::from(reported_client.is_some()));
+            assert_eq!(
+                events
+                    .first()
+                    .map(|event| event.tags["upstream_client"].as_str()),
+                reported_client
+            );
+        }
+        // Unthrottle, or the backend 413 test sees its report dropped.
+        super::HEADROOM_BODY_LIMIT_LAST_REPORTED.store(0, Ordering::Relaxed);
     }
 
     #[test]

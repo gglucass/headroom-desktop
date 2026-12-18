@@ -69,6 +69,9 @@ pub(crate) enum FaultKind {
     Permissions,
     ReadOnly,
     DiskFull,
+    /// The filesystem itself is damaged (Windows ERROR_FILE_CORRUPT /
+    /// ERROR_DISK_CORRUPT): only a disk check repairs it (RUST-YM/YN).
+    Corrupt,
 }
 
 impl FaultKind {
@@ -78,6 +81,7 @@ impl FaultKind {
             FaultKind::Permissions => "permissions",
             FaultKind::ReadOnly => "read_only",
             FaultKind::DiskFull => "disk_full",
+            FaultKind::Corrupt => "corrupt",
         }
     }
 
@@ -92,6 +96,9 @@ impl FaultKind {
 /// about the file itself (NotFound, bad data) or are transient are `None`.
 pub(crate) fn classify(err: &std::io::Error) -> Option<FaultKind> {
     use std::io::ErrorKind;
+    if cfg!(windows) && matches!(err.raw_os_error(), Some(1392 | 1393)) {
+        return Some(FaultKind::Corrupt);
+    }
     match err.kind() {
         ErrorKind::PermissionDenied => {
             // EACCES is the permission bits; EPERM, and Windows' one
@@ -388,6 +395,9 @@ fn issue_text(op: Op, kind: FaultKind, dir: &str, external_volume: bool) -> Stri
         FaultKind::DiskFull => format!(
             "The disk holding {dir} is full. Free up some space; Headroom picks up again on its own."
         ),
+        FaultKind::Corrupt => format!(
+            "Windows reports the disk holding {dir} as damaged. Check that drive for errors (File Explorer: the drive's Properties > Tools > Check); Headroom picks up again on its own."
+        ),
     };
     format!("{lead} {detail}")
 }
@@ -423,6 +433,7 @@ mod tests {
     fn classifies_windows_codes() {
         assert_eq!(classify(&os_err(5)), Some(FaultKind::Blocked)); // ERROR_ACCESS_DENIED
         assert_eq!(classify(&os_err(112)), Some(FaultKind::DiskFull)); // ERROR_DISK_FULL
+        assert_eq!(classify(&os_err(1392)), Some(FaultKind::Corrupt)); // ERROR_FILE_CORRUPT
         assert_eq!(classify(&os_err(2)), None);
     }
 
@@ -651,6 +662,7 @@ mod tests {
                 FaultKind::Permissions,
                 FaultKind::ReadOnly,
                 FaultKind::DiskFull,
+                FaultKind::Corrupt,
             ] {
                 for external_volume in [false, true] {
                     let text = issue_text(op, kind, "~/Headroom", external_volume);
