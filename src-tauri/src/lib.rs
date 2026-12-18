@@ -8389,6 +8389,27 @@ fn webview_lockfile_held(lockfile: &std::path::Path) -> bool {
         .is_err_and(|err| err.raw_os_error() == Some(32))
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn check_linux_display(
+    display: Option<std::ffi::OsString>,
+    wayland_display: Option<std::ffi::OsString>,
+    mut stderr: impl std::io::Write,
+) -> bool {
+    // Shells can export an empty DISPLAY. Passing that through to tao with
+    // no Wayland display makes GTK initialization panic on a headless host.
+    if display.is_some_and(|s| !s.is_empty()) || wayland_display.is_some_and(|s| !s.is_empty()) {
+        return true;
+    }
+
+    // A launch from a headless shell (RUST-MN: SSH into a cloud box) is
+    // the user's setup, not a bug. Say so on the terminal and keep it out of Sentry.
+    let msg =
+        "Headroom requires a graphical display. Set DISPLAY or WAYLAND_DISPLAY before launching.";
+    let _ = writeln!(stderr, "{msg}");
+    log::info!("{msg}");
+    false
+}
+
 pub fn run() {
     // The VS Code wrapper is a signed copy of this binary (claude_wrapper.rs):
     // it runs the Python wrapper and exits before anything of the app starts.
@@ -8468,15 +8489,12 @@ pub fn run() {
     }
 
     #[cfg(target_os = "linux")]
-    {
-        let has_display =
-            std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok();
-        if !has_display {
-            log::error!(
-                "Headroom requires a graphical display. Set DISPLAY or WAYLAND_DISPLAY before launching."
-            );
-            std::process::exit(1);
-        }
+    if !check_linux_display(
+        std::env::var_os("DISPLAY"),
+        std::env::var_os("WAYLAND_DISPLAY"),
+        std::io::stderr(),
+    ) {
+        std::process::exit(1);
     }
 
     // Raw pre-upgrade snapshot of the user-state files, before AppState::new
@@ -10078,11 +10096,15 @@ fn learn_failure_is_agent_cli_outdated(text: &str) -> bool {
 /// `~/.codex/ollama-launch-models.json` without a field Codex now requires),
 /// or a `~/.codex/config.toml` whose values Codex's schema rejects (RUST-TB:
 /// a root key appended under a trailing `[features]` table).
+/// Also Codex's own Windows sandbox refusing to start a session ("elevated
+/// Windows sandbox requires effective `:root` read access", openai/codex#46114,
+/// a Codex bug Headroom cannot fix from its side).
 /// Every `codex exec` on the machine fails the same way until the user fixes
 /// that file, and the failure tail shown in the app already names it.
 fn learn_failure_is_agent_config_broken(text: &str) -> bool {
     text.contains("failed to parse model_catalog_json")
         || text.contains("Error loading config.toml")
+        || text.contains("windows sandbox failed:")
 }
 
 /// The agent's Windows launcher points at a program that is not there: npm's
@@ -11305,6 +11327,21 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         tray_builder = tray_builder.menu(&menu);
     }
 
+    // tray-icon uses File::create on predictable PNG names, including on
+    // every icon update. Its /tmp/tray-icon fallback can belong to another
+    // user (RUST-YS) or contain links to files we must never truncate.
+    #[cfg(target_os = "linux")]
+    {
+        let Some(base) = dirs::runtime_dir().or_else(dirs::cache_dir) else {
+            log::info!("tray: no per-user icon directory; running without a tray icon");
+            return Ok(());
+        };
+        let tray_builder = tray_builder.temp_dir_path(base.join("Headroom/tray-icon"));
+        if let Err(err) = tray_builder.build(app) {
+            log::info!("tray: could not create the tray icon ({err}); running without a tray icon");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
     tray_builder.build(app)?;
 
     Ok(())
@@ -11492,7 +11529,23 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
             let visual =
                 debounced_tray_runtime_visual(raw_visual, last_non_booting, &mut unhealthy_streak);
 
-            if let Some(tray) = app.tray_by_id("headroom-tray") {
+            // The Linux tray is optional. Losing it must not also silence
+            // the only notification when a tool stops routing through us.
+            if visual == TrayRuntimeVisual::Disconnected
+                && disconnect_notice_due(last_non_booting)
+                && !SHUTTING_DOWN.load(Ordering::Acquire)
+            {
+                let _ = show_notification_impl(
+                    &app,
+                    "Headroom",
+                    "Your coding tools were disconnected. Open Headroom to reconnect them.",
+                    Some("connectors".into()),
+                );
+            }
+
+            let tray = app.tray_by_id("headroom-tray");
+            let has_tray = tray.is_some();
+            if let Some(tray) = tray {
                 let today = {
                     let savings_state: tauri::State<'_, TraySessionSavings> = app.state();
                     let today = *savings_state.0.lock();
@@ -11582,7 +11635,6 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                         let _ = tray.set_icon(Some(icon));
                         icon_changed = true;
                         frame_index = (frame_index + 1) % icons.booting_frames.len();
-                        last_non_booting = Some(TrayRuntimeVisual::Booting);
                     }
                     TrayRuntimeVisual::Running => {
                         let dollars = {
@@ -11629,7 +11681,6 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                                 new_rgba, new_w, new_h,
                             )));
                             icon_changed = true;
-                            last_non_booting = Some(TrayRuntimeVisual::Running);
                             last_displayed_dollars = Some(dollars);
                         }
                         pulse_drawn_last_tick = pulse.is_some();
@@ -11638,14 +11689,12 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                         if last_non_booting != Some(TrayRuntimeVisual::Off) {
                             let _ = tray.set_icon(Some(icons.off.clone()));
                             icon_changed = true;
-                            last_non_booting = Some(TrayRuntimeVisual::Off);
                         }
                     }
                     TrayRuntimeVisual::Paused => {
                         if last_non_booting != Some(TrayRuntimeVisual::Paused) {
                             let _ = tray.set_icon(Some(icons.paused.clone()));
                             icon_changed = true;
-                            last_non_booting = Some(TrayRuntimeVisual::Paused);
                             last_displayed_dollars = None;
                         }
                     }
@@ -11654,7 +11703,6 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                         if last_non_booting != Some(TrayRuntimeVisual::Gated) {
                             let _ = tray.set_icon(Some(icons.paused.clone()));
                             icon_changed = true;
-                            last_non_booting = Some(TrayRuntimeVisual::Gated);
                             last_displayed_dollars = None;
                         }
                     }
@@ -11662,7 +11710,6 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                         if last_non_booting != Some(TrayRuntimeVisual::Unhealthy) {
                             let _ = tray.set_icon(Some(icons.off.clone()));
                             icon_changed = true;
-                            last_non_booting = Some(TrayRuntimeVisual::Unhealthy);
                             last_displayed_dollars = None;
                         }
                     }
@@ -11670,17 +11717,6 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                         if last_non_booting != Some(TrayRuntimeVisual::Disconnected) {
                             let _ = tray.set_icon(Some(icons.off.clone()));
                             icon_changed = true;
-                            // Only notify when transitioning from a healthy running
-                            // state — not on first boot or from other non-running states.
-                            if disconnect_notice_due(last_non_booting) {
-                                let _ = show_notification_impl(
-                                    &app,
-                                    "Headroom",
-                                    "Your coding tools were disconnected. Open Headroom to reconnect them.",
-                                    Some("connectors".into()),
-                                );
-                            }
-                            last_non_booting = Some(TrayRuntimeVisual::Disconnected);
                             last_displayed_dollars = None;
                         }
                     }
@@ -11702,14 +11738,16 @@ fn spawn_tray_runtime_icon_updater(app: AppHandle) {
                         Err(err) => log::warn!("tray: set_tooltip failed: {err}"),
                     }
                 }
-            } else {
-                break;
             }
+            last_non_booting = Some(visual);
 
             // Only transitional states need quick polling. In steady state the
             // tray icon is unchanged, and `runtime_status()` is one of the few
             // always-on paths that can still hit the local proxy / filesystem.
-            let sleep = if pulse_drawn_last_tick {
+            let sleep = if !has_tray {
+                // No icon to animate while booting.
+                std::time::Duration::from_secs(5)
+            } else if pulse_drawn_last_tick {
                 // Mid-blip: the next frame (or the plain icon) is due now.
                 std::time::Duration::from_millis(160)
             } else {
@@ -11842,14 +11880,84 @@ fn auto_pause_notification_body(startup_error: Option<&str>) -> String {
     }
 }
 
+/// A backend whose upstream pool is wedged still answers /readyz, but fails
+/// every request with a PoolTimeout until it restarts (user 6153 on
+/// 2026-12-07: 147 of 148 Codex requests, all day). One desktop never has the
+/// pool's 500 connections in use at once, so a few pool timeouts close
+/// together mean a wedge, and a restart is the fix a user would make.
+struct PoolWedgeWatch {
+    count: u64,
+    last_three: [Option<std::time::Instant>; Self::STRIKES],
+    last_restart: Option<std::time::Instant>,
+}
+
+impl PoolWedgeWatch {
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+    const STRIKES: usize = 3;
+    const MIN_RESTART_GAP: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+    fn new(count: u64) -> Self {
+        Self {
+            count,
+            last_three: [None; Self::STRIKES],
+            last_restart: None,
+        }
+    }
+
+    /// Fed the running pool-timeout count each tick; true when the backend
+    /// should be restarted now.
+    fn should_restart(&mut self, count: u64, now: std::time::Instant) -> bool {
+        // A rolling window counts strikes on both sides of any poll boundary.
+        // We only need the third newest observation to decide.
+        let new_strikes = count.saturating_sub(self.count).min(Self::STRIKES as u64) as usize;
+        self.count = count;
+        self.last_three.rotate_left(new_strikes);
+        self.last_three[Self::STRIKES - new_strikes..].fill(Some(now));
+        let wedged = self.last_three[0].is_some_and(|at| now.duration_since(at) < Self::WINDOW);
+        let rested = self
+            .last_restart
+            .is_none_or(|at| now.duration_since(at) >= Self::MIN_RESTART_GAP);
+        wedged && rested
+    }
+
+    fn restarted(&mut self, now: std::time::Instant) {
+        self.last_restart = Some(now);
+        self.last_three.fill(None);
+    }
+
+    fn reset_strikes(&mut self, count: u64) {
+        self.count = count;
+        self.last_three.fill(None);
+    }
+}
+
+fn restart_pool_wedge(
+    state: &AppState,
+    observed_pid: Option<u32>,
+    pool_wedge: &mut PoolWedgeWatch,
+) -> bool {
+    if !state.stop_headroom_for_pool_wedge(observed_pid) {
+        return false;
+    }
+    pool_wedge.restarted(std::time::Instant::now());
+    // warn -> Sentry: one event per restart says how often this fires.
+    log::warn!(
+        "watchdog: stopped backend with a wedged upstream pool (PoolTimeout); starting replacement"
+    );
+    // Re-read the live pause and pricing gates in the normal start path,
+    // since either can change during the stop.
+    if let Err(err) = state.ensure_headroom_running() {
+        log::info!("watchdog: restart after pool wedge failed: {err:#}");
+    }
+    true
+}
+
 /// Every 5s, check whether the Python proxy is actually reachable while the
 /// app thinks the runtime should be up. If it isn't, try to restart via
 /// `ensure_headroom_running`. After 3 consecutive failures (~15s down) we
 /// give up: pause the runtime, flip `proxy_bypass=true` so the Rust intercept
 /// passes traffic straight through to api.anthropic.com, and notify the user.
-/// The user's `~/.claude/settings.json` env, hook, and shell blocks stay
-/// intact — `start_headroom` clears bypass and brings Python back up without
-/// needing to re-install anything on disk.
+/// The user's client settings stay wired so Resume can bring Python back up.
 fn spawn_proxy_watchdog(app: AppHandle) {
     const POLL: std::time::Duration = std::time::Duration::from_secs(5);
     const MAX_CONSECUTIVE_FAILURES: u32 = 3;
@@ -11902,6 +12010,8 @@ fn spawn_proxy_watchdog(app: AppHandle) {
         // The proxy's stdout/stderr logs were capped only at spawn, and a proxy
         // runs for days or weeks. Checked every ~5 minutes of ticks.
         let mut ticks_since_log_cap: u32 = 0;
+        let mut pool_wedge = PoolWedgeWatch::new(proxy_intercept::pool_timeout_count());
+        let mut last_backend_pid = None;
 
         loop {
             std::thread::sleep(POLL);
@@ -11923,6 +12033,13 @@ fn spawn_proxy_watchdog(app: AppHandle) {
 
             let state: tauri::State<'_, AppState> = app.state();
             let runtime = state.runtime_status();
+            let pool_timeout_count = proxy_intercept::pool_timeout_count();
+            let backend_changed = last_backend_pid
+                .replace(runtime.headroom_pid)
+                .is_some_and(|pid| pid != runtime.headroom_pid);
+            if just_resumed || backend_changed {
+                pool_wedge.reset_strikes(pool_timeout_count);
+            }
 
             // Self-heal: if a previous give-up auto-paused the runtime, keep
             // trying to bring it back on a backoff instead of staying dead
@@ -11932,6 +12049,7 @@ fn spawn_proxy_watchdog(app: AppHandle) {
             // it either observes the proxy recover or re-gives-up, which
             // reschedules the next retry with a longer backoff.
             if runtime.auto_paused {
+                pool_wedge.reset_strikes(pool_timeout_count);
                 // Not mid-upgrade: its stop_headroom would kill the proxy boot
                 // validation is waiting on and roll back a good upgrade ("Retry
                 // update" from the auto-paused state is exactly this). The
@@ -12004,6 +12122,7 @@ fn spawn_proxy_watchdog(app: AppHandle) {
                 bypass_active,
             );
             if !should_be_up {
+                pool_wedge.reset_strikes(pool_timeout_count);
                 // The failed start (or the launch) that found the base gone
                 // started one re-download; if that one failed (offline, a
                 // login launch before the network is up) nothing retried
@@ -12039,6 +12158,8 @@ fn spawn_proxy_watchdog(app: AppHandle) {
                 continue;
             }
 
+            let pool_wedged =
+                pool_wedge.should_restart(pool_timeout_count, std::time::Instant::now());
             if runtime.proxy_reachable {
                 consecutive_failures = 0;
                 hung_kill_attempted = false;
@@ -12055,6 +12176,10 @@ fn spawn_proxy_watchdog(app: AppHandle) {
                 // End of "down episode" — re-arm Sentry capture so a future
                 // crash fires a fresh event.
                 WATCHDOG_DOWN_CAPTURED.store(false, Ordering::Release);
+                if pool_wedged && restart_pool_wedge(&state, runtime.headroom_pid, &mut pool_wedge)
+                {
+                    continue;
+                }
                 if !kompress_prefetch_spawned {
                     kompress_prefetch_spawned = true;
                     let app_clone = app.clone();
@@ -12096,11 +12221,21 @@ fn spawn_proxy_watchdog(app: AppHandle) {
             // forwards nothing to an unselected port and no strike is ever
             // counted, so adopt it here; ensure_headroom_running vets argv
             // before selecting.
-            if !crate::backend_port::selected()
-                && (tolerant_outcome == "ok" || readyz_failure_is_upstream_only(&tolerant_outcome))
-            {
-                if let Err(err) = state.ensure_headroom_running() {
-                    log::info!("watchdog: adopting unselected backend failed: {err:#}");
+            // /readyz's upstream HEAD can also exhaust the same pool as
+            // client requests. An upstream-only 503 still allows pool
+            // recovery when the intercept has separately seen strikes.
+            let upstream_only = readyz_failure_is_upstream_only(&tolerant_outcome);
+            if tolerant_outcome == "ok" || upstream_only {
+                if !crate::backend_port::selected() {
+                    if let Err(err) = state.ensure_headroom_running() {
+                        log::info!("watchdog: adopting unselected backend failed: {err:#}");
+                    }
+                } else if pool_wedged
+                    && restart_pool_wedge(&state, runtime.headroom_pid, &mut pool_wedge)
+                {
+                    consecutive_failures = 0;
+                    hung_kill_attempted = false;
+                    continue;
                 }
             }
             if tolerant_outcome == "ok" {
@@ -12114,7 +12249,7 @@ fn spawn_proxy_watchdog(app: AppHandle) {
             // process itself is alive and healthy — only the cached upstream
             // probe is down (network blip / sleep-wake). /readyz is a readiness
             // signal, not a liveness one; don't count it as the process dying.
-            if readyz_failure_is_upstream_only(&tolerant_outcome) {
+            if upstream_only {
                 log::info!(
                     "watchdog: backend /readyz 503 with only upstream unhealthy (transient connectivity); not counting failure"
                 );
@@ -13937,6 +14072,54 @@ mod tests {
         assert!(still_ignored, "an inherited SIG_IGN was replaced");
     }
 
+    #[test]
+    fn linux_display_check_explains_empty_and_unset_displays() {
+        for (x11, wayland, expected) in [
+            (None, None, false),
+            (Some(""), None, false),
+            (None, Some(""), false),
+            (Some(""), Some(""), false),
+            (Some(":0"), Some(""), true),
+            (Some(""), Some("wayland-0"), true),
+        ] {
+            let mut stderr = Vec::new();
+            let configured = super::check_linux_display(
+                x11.map(Into::into),
+                wayland.map(Into::into),
+                &mut stderr,
+            );
+            assert_eq!(configured, expected, "X11={x11:?}, Wayland={wayland:?}");
+            if expected {
+                assert!(stderr.is_empty());
+            } else {
+                assert!(String::from_utf8(stderr)
+                    .unwrap()
+                    .contains("Set DISPLAY or WAYLAND_DISPLAY"));
+            }
+        }
+    }
+
+    // The builder hides its path and building it requires a live GTK loop.
+    // Pin the override at the call site so it cannot silently fall back to
+    // the shared temporary directory on machines without XDG_RUNTIME_DIR.
+    #[test]
+    fn linux_tray_never_builds_in_the_shared_temp_directory() {
+        let source = include_str!("lib.rs").replace('\r', "");
+        let (_, setup) = source.split_once("\nfn setup_tray(").unwrap();
+        let (setup, _) = setup.split_once("\n}").unwrap();
+        let (linux, _) = setup
+            .split_once("#[cfg(not(target_os = \"linux\"))]")
+            .unwrap();
+        let (selection, build) = linux
+            .split_once("tray_builder.temp_dir_path(base.join(")
+            .expect("per-user icon path");
+        let (_, missing) = selection
+            .split_once("let Some(base) = dirs::runtime_dir().or_else(dirs::cache_dir) else")
+            .expect("per-user base or skip the tray");
+        assert!(missing.contains("return Ok(());"));
+        assert!(build.contains("if let Err(err) = tray_builder.build(app)"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn tray_library_probe_skips_a_missing_library() {
@@ -14036,6 +14219,26 @@ mod tests {
             super::tray_raw_visual(&paused, true, || false),
             TrayRuntimeVisual::Paused
         );
+    }
+
+    #[test]
+    fn disconnect_monitor_survives_a_missing_tray() {
+        // The updater needs a running Tauri app. Check the loop wiring as
+        // well as the edge trigger: a missing tray used to end the thread.
+        let source = include_str!("lib.rs").replace('\r', "");
+        let (_, updater) = source
+            .split_once("\nfn spawn_tray_runtime_icon_updater(")
+            .unwrap();
+        let (updater, _) = updater.split_once("\n}").unwrap();
+        let (monitor, icons) = updater.split_once("app.tray_by_id(").unwrap();
+        assert!(monitor.contains("disconnect_notice_due(last_non_booting)"));
+        assert!(monitor.contains("show_notification_impl("));
+        assert!(!icons.contains("break;"));
+        assert!(icons.contains("\n            last_non_booting = Some(visual);"));
+        assert!(!super::disconnect_notice_due(None));
+        assert!(!super::disconnect_notice_due(Some(
+            TrayRuntimeVisual::Disconnected
+        )));
     }
 
     #[test]
@@ -17642,6 +17845,76 @@ Some unrelated content.
     }
 
     #[test]
+    fn pool_wedge_restarts_on_close_strikes_and_rests_between_restarts() {
+        let t0 = std::time::Instant::now();
+        let min = |m: u64| t0 + std::time::Duration::from_secs(m * 60);
+        let mut watch = super::PoolWedgeWatch::new(5);
+        assert!(
+            !watch.should_restart(7, min(1)),
+            "two strikes are not a wedge"
+        );
+        assert!(
+            !watch.should_restart(7, min(11)),
+            "strikes spread past the window age out"
+        );
+        assert!(
+            watch.should_restart(10, min(12)),
+            "three in a window restart"
+        );
+        watch.restarted(min(12));
+        assert!(
+            !watch.should_restart(20, min(20)),
+            "a wedge right after a restart waits out the gap"
+        );
+        assert!(
+            !watch.should_restart(20, min(43)),
+            "strikes held back by the gap are stale once the pool recovers"
+        );
+        assert!(watch.should_restart(23, min(44)));
+    }
+
+    #[test]
+    fn pool_wedge_counts_close_strikes_across_the_watchdogs_startup_window() {
+        let t0 = std::time::Instant::now();
+        let min = |m: u64| t0 + std::time::Duration::from_secs(m * 60);
+        let mut watch = super::PoolWedgeWatch::new(0);
+        assert!(!watch.should_restart(2, min(9)));
+        assert!(watch.should_restart(3, min(10)));
+    }
+
+    #[test]
+    fn pool_wedge_recovery_preserves_a_pause_or_gate_changed_during_the_stop() {
+        let (_, recovery) = include_str!("lib.rs")
+            .split_once("fn restart_pool_wedge(")
+            .expect("pool wedge recovery present");
+        let (recovery, _) = recovery
+            .split_once("fn spawn_proxy_watchdog(")
+            .expect("end of pool wedge recovery");
+        assert!(recovery.contains("state.stop_headroom_for_pool_wedge(observed_pid)"));
+        assert!(recovery.contains("state.ensure_headroom_running()"));
+        assert!(!recovery.contains("state.resume_runtime()"));
+    }
+
+    #[test]
+    fn pool_wedge_recovery_can_run_when_readyz_reports_only_upstream_unhealthy() {
+        let (_, watchdog) = include_str!("lib.rs")
+            .split_once("fn spawn_proxy_watchdog(")
+            .expect("watchdog present");
+        let (_, reprobe) = watchdog
+            .split_once("let tolerant_outcome =")
+            .expect("direct readiness probe present");
+        let (reprobe, _) = reprobe
+            .split_once("if tolerant_outcome == \"ok\" {")
+            .expect("end of common re-probe handling");
+        assert!(reprobe.contains("if tolerant_outcome == \"ok\" || upstream_only"));
+        assert!(reprobe.contains("readyz_failure_is_upstream_only(&tolerant_outcome)"));
+        assert!(reprobe.contains("else if pool_wedged"));
+        assert!(
+            reprobe.contains("restart_pool_wedge(&state, runtime.headroom_pid, &mut pool_wedge)")
+        );
+    }
+
+    #[test]
     fn readyz_failure_is_upstream_only_matches_only_upstream() {
         assert!(readyz_failure_is_upstream_only("http_503:upstream"));
         assert!(!readyz_failure_is_upstream_only("http_503:upstream,memory"));
@@ -18038,6 +18311,10 @@ Some unrelated content.
         // RUST-TB verbatim: our compact tip's line appended under `[features]`.
         assert!(learn_failure_is_agent_config_broken(
             "LLM analysis failed: `codex exec --skip-git-repo-check -c features.unbounded_connection_retries=false` failed (exit 1):\nError loading config.toml: invalid type: integer `150000`, expected a boolean\nin `features`\n"
+        ));
+        // A customer 2026-12-10 verbatim (Windows 11, wheel 0.45.0): openai/codex#46114.
+        assert!(learn_failure_is_agent_config_broken(
+            "LLM analysis failed: `codex exec --skip-git-repo-check -c features.unbounded_connection_retries=false` failed (exit 1): Reading prompt from stdin... 2026-12-10T22:31:52.170841Z ERROR codex_core::session: Failed to create session: failed to load AGENTS.md instructions for environment `local`: fs sandbox helper failed with status exit code: 1: windows sandbox failed: elevated Windows sandbox requires effective `:root` read access"
         ));
         assert!(!learn_failure_is_agent_config_broken(
             "LLM analysis failed: `codex exec` failed (exit 1):\nError: stream disconnected\n"

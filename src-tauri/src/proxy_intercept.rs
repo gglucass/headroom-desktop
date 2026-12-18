@@ -3353,7 +3353,12 @@ fn note_codex_prompt_outcome(
             }
             scope.set_tag("upstream_request_path", req_path);
             if let Some(traceback) = &backend_traceback {
-                scope.set_extra("backend_traceback", traceback.as_str().into());
+                // Under a key already in the project's safeFields: sent as
+                // `backend_traceback`, the server scrubber turned every 0.9.69
+                // event into [Filtered]. `newest_traceback` keeps only file
+                // basenames, functions and the exception class, so nothing
+                // here needs the scrubber.
+                scope.set_extra("stderr_tail_redacted", traceback.as_str().into());
             }
             if !error_body.is_empty() {
                 scope.set_tag("upstream_error_shape", codex_error_shape_tag(error_body));
@@ -3485,11 +3490,48 @@ fn with_unreachable_cause(kind: String) -> String {
         .join(".headroom")
         .join("logs")
         .join(format!("proxy-{}.log", crate::backend_port::get()));
-    let from = std::fs::metadata(&log).map_or(0, |m| m.len().saturating_sub(64 * 1024));
-    let cause = crate::log_text_since(&log, from)
-        .as_deref()
-        .map_or("unlogged", unreachable_cause);
+    let cause = POOL_TIMEOUTS.observe(|| {
+        let from = std::fs::metadata(&log).map_or(0, |m| m.len().saturating_sub(64 * 1024));
+        crate::log_text_since(&log, from)
+    });
     format!("{kind}:{cause}")
+}
+
+static POOL_TIMEOUTS: PoolTimeoutLog = PoolTimeoutLog::new();
+
+pub(crate) fn pool_timeout_count() -> u64 {
+    POOL_TIMEOUTS.count.load(Ordering::Relaxed)
+}
+
+struct PoolTimeoutLog {
+    last_line: parking_lot::Mutex<Option<String>>,
+    count: AtomicU64,
+}
+
+impl PoolTimeoutLog {
+    const fn new() -> Self {
+        Self {
+            last_line: parking_lot::Mutex::new(None),
+            count: AtomicU64::new(0),
+        }
+    }
+
+    fn observe(&self, read_tail: impl FnOnce() -> Option<String>) -> &'static str {
+        // Keep the tail read in order with the previous observation. The
+        // watchdog reads the count independently of this disk I/O.
+        let mut last_line = self.last_line.lock();
+        let tail = read_tail();
+        let Some((line, cause)) = tail.as_deref().and_then(latest_unreachable_cause) else {
+            return "unlogged";
+        };
+        // The newest line can belong to another request. A single logged
+        // timeout must not earn a watchdog strike for every 502 that sees it.
+        if cause == "pool_timeout" && last_line.as_deref() != Some(line) {
+            *last_line = Some(line.to_owned());
+            self.count.fetch_add(1, Ordering::Relaxed);
+        }
+        cause
+    }
 }
 
 /// The cause on the newest connect-failure line of a wheel log tail: the
@@ -3499,7 +3541,7 @@ fn with_unreachable_cause(kind: String) -> String {
 /// its colon, a pool or connect timeout this cannot tell apart ("timeout").
 /// shortcut: the newest line can be a concurrent request's; fine for a
 /// per-day tally, read the log itself before acting on a single failure.
-fn unreachable_cause(log_tail: &str) -> &'static str {
+fn latest_unreachable_cause(log_tail: &str) -> Option<(&str, &'static str)> {
     const LINES: &[&str] = &[
         "Connection error to upstream API",
         "failed before upstream response",
@@ -3517,14 +3559,11 @@ fn unreachable_cause(log_tail: &str) -> &'static str {
         ("reset", "reset"),
         ("forcibly closed", "reset"),
     ];
-    let Some(line) = log_tail
+    let line = log_tail
         .lines()
         .rev()
-        .find(|line| LINES.iter().any(|marker| line.contains(marker)))
-    else {
-        return "unlogged";
-    };
-    CAUSES
+        .find(|line| LINES.iter().any(|marker| line.contains(marker)))?;
+    let cause = CAUSES
         .iter()
         .find(|(needle, _)| line.contains(needle))
         .map_or_else(
@@ -3536,7 +3575,8 @@ fn unreachable_cause(log_tail: &str) -> &'static str {
                 }
             },
             |(_, cause)| cause,
-        )
+        );
+    Some((line, cause))
 }
 
 /// Bound on the error-body slice we peek for a Sentry report (and forward).
@@ -4875,33 +4915,52 @@ async fn forward_direct_with_optional_body_permit(
         return;
     }
 
-    // An `Expect: 100-continue` client holds the body back until it sees the
-    // interim response — without this it deadlocks against our body read
-    // below until one side times out.
+    // Cap the client-declared body before it sizes the allocation below.
+    if parsed.content_length.is_some_and(|n| n > MAX_DIRECT_BODY) {
+        // Anthropic's Messages endpoint has a 32 MB cap (RUST-YQ). Other
+        // endpoints (including Message Batches) and custom upstreams can have
+        // higher limits, so on those routes this is Headroom's own refusal.
+        let anthropic_messages = url
+            .strip_prefix(ANTHROPIC_DIRECT_BASE)
+            .and_then(|path| path.split('?').next())
+            .is_some_and(|path| matches!(path, "/v1/messages" | "/v1/messages/count_tokens"));
+        if anthropic_messages {
+            log::info!(
+                "direct path refused a {} byte request over the body cap",
+                parsed.content_length.unwrap_or_default()
+            );
+            const TOO_LARGE: &str = r#"{"type":"error","error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}"#;
+            let _ = client
+                .write_all(
+                    format!(
+                        "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{TOO_LARGE}",
+                        TOO_LARGE.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        } else {
+            let client_kind = if plugin_route.is_none() && is_codex_request_head(&parsed) {
+                "codex"
+            } else {
+                "other"
+            };
+            report_headroom_body_limit(client_kind, "intercept", 413, parsed.content_length);
+            let _ = client
+                .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        }
+        return;
+    }
+
+    // Invite the upload only after accepting the declared size. A client
+    // waiting for Continue can otherwise start sending a body we're closing on.
     if header_value("expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
         && client
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
             .await
             .is_err()
     {
-        return;
-    }
-
-    // Cap the client-declared body before it sizes the allocation below.
-    if parsed.content_length.is_some_and(|n| n > MAX_DIRECT_BODY) {
-        report_headroom_body_limit(
-            if is_codex_request_head(&parsed) {
-                "codex"
-            } else {
-                "other"
-            },
-            "intercept",
-            413,
-            parsed.content_length,
-        );
-        let _ = client
-            .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n")
-            .await;
         return;
     }
 
@@ -5892,10 +5951,9 @@ mod tests {
         response_content_type, sanitize_stale_tool_references, should_report_throttled,
         should_report_upstream_error, stamp_client_header, stamp_codex_client_header,
         stamp_headroom_bypass_header, stamp_request_header, strip_request_header,
-        take_plugin_route, unreachable_cause, verdict_permits_reuse, verdict_unwires_clients,
-        with_unreachable_cause, BypassFlag, CodexTerminalReader, HeldPortVerdict,
-        ParsedRequestHead, PortProbe, ResponseSniffer, SharedToken,
-        FIRST_OPTIMIZED_REQUEST_REPORTED,
+        take_plugin_route, verdict_permits_reuse, verdict_unwires_clients, with_unreachable_cause,
+        BypassFlag, CodexTerminalReader, HeldPortVerdict, ParsedRequestHead, PortProbe,
+        ResponseSniffer, SharedToken, FIRST_OPTIMIZED_REQUEST_REPORTED,
     };
     use crate::backend_port;
     use crate::bearer::BearerToken;
@@ -8547,6 +8605,9 @@ mod tests {
     /// Line shapes from wheel 0.41.0's streaming, passthrough and buffered paths.
     #[test]
     fn unreachable_cause_names_what_the_backend_logged_last() {
+        let unreachable_cause = |tail: &str| {
+            super::latest_unreachable_cause(tail).map_or("unlogged", |(_, cause)| cause)
+        };
         let line = |text: &str| format!("2026-10-29 10:28:40,123 - headroom.proxy - {text}\n");
         let pool = line("ERROR - [hr_1] Connection error to upstream API: PoolTimeout('')");
         let retry = line("WARNING - [hr_1] Connection error to upstream API (attempt 1/3): ConnectTimeout(''); retrying in 900ms");
@@ -8577,6 +8638,22 @@ mod tests {
             with_unreachable_cause("502:provider".into()),
             "502:provider"
         );
+    }
+
+    #[test]
+    fn pool_timeout_log_does_not_count_one_line_for_multiple_responses() {
+        let timeouts = super::PoolTimeoutLog::new();
+        let first =
+            "2026-12-08 10:28:40,123 - headroom.proxy - ERROR - [hr_1] Request failed: PoolTimeout";
+        assert_eq!(timeouts.observe(|| Some(first.into())), "pool_timeout");
+        assert_eq!(timeouts.observe(|| None), "unlogged");
+        assert_eq!(timeouts.observe(|| Some(first.into())), "pool_timeout");
+        assert_eq!(timeouts.observe(|| Some(first.into())), "pool_timeout");
+        assert_eq!(timeouts.count.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let next =
+            "2026-12-08 10:29:00,123 - headroom.proxy - ERROR - [hr_5] Request failed: PoolTimeout";
+        assert_eq!(timeouts.observe(|| Some(next.into())), "pool_timeout");
+        assert_eq!(timeouts.count.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -10759,6 +10836,94 @@ mod tests {
         let event = capture.0.lock().take().expect("backend 413 Sentry event");
         assert_eq!(event.tags["body_limit_source"], "backend");
         assert_eq!(event.extra.get("request_bytes"), Some(&110_000_000.into()));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn direct_body_cap_reports_headrooms_own_refusals() {
+        use sentry::SentryFutureExt;
+        use std::sync::atomic::Ordering;
+
+        #[derive(Default)]
+        struct Capture(Mutex<Vec<sentry::protocol::Event<'static>>>);
+        impl sentry::Transport for Capture {
+            fn send_envelope(&self, envelope: sentry::Envelope) {
+                self.0.lock().extend(envelope.event().cloned());
+            }
+        }
+
+        // RUST-YQ: a 163 MiB Claude request on the direct path is past
+        // Anthropic's 32 MB cap, so it is the client's to see, not Sentry's.
+        let capture = Arc::new(Capture::default());
+        crate::upstream_override::publish(Default::default());
+        for (path, headers, upstream, reported_client) in [
+            (
+                "/v1/messages?beta=true",
+                "",
+                super::ANTHROPIC_DIRECT_BASE,
+                None,
+            ),
+            (
+                "/v1/responses",
+                "",
+                super::ANTHROPIC_DIRECT_BASE,
+                Some("codex"),
+            ),
+            ("/v1/messages", "", "http://127.0.0.1:9", Some("other")),
+            (
+                "/v1/messages/batches",
+                "",
+                super::ANTHROPIC_DIRECT_BASE,
+                Some("other"),
+            ),
+            (
+                "/v1/chat/completions",
+                "x-headroom-base-url: https://provider.example\r\n",
+                super::ANTHROPIC_DIRECT_BASE,
+                Some("other"),
+            ),
+        ] {
+            let head = format!(
+                "POST {path} HTTP/1.1\r\n{headers}Content-Length: 171349377\r\nExpect: 100-continue\r\n\r\n"
+            );
+            super::HEADROOM_BODY_LIMIT_LAST_REPORTED.store(0, Ordering::Relaxed);
+            capture.0.lock().clear();
+            let hub = Arc::new(sentry::Hub::new(
+                Some(Arc::new(sentry::Client::from(sentry::ClientOptions {
+                    dsn: Some("https://public@sentry.invalid/1".parse().unwrap()),
+                    transport: Some(Arc::new(capture.clone())),
+                    ..Default::default()
+                }))),
+                Arc::default(),
+            ));
+            let (intercept, intercept_addr) = bind_ephemeral().await;
+            let mut client = TcpStream::connect(intercept_addr).await.unwrap();
+            let (accepted, _) = intercept.accept().await.unwrap();
+            super::forward_direct_to_anthropic(accepted, head.into_bytes(), upstream)
+                .bind_hub(hub)
+                .await;
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            let response = String::from_utf8(response).unwrap();
+            // The final refusal must arrive before the client starts uploading.
+            assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+            assert!(response.contains("\r\nConnection: close\r\n"), "{response}");
+            assert_eq!(
+                response.contains("\"request_too_large\""),
+                reported_client.is_none(),
+                "{path} at {upstream}: {response}"
+            );
+            let events = capture.0.lock();
+            assert_eq!(events.len(), usize::from(reported_client.is_some()));
+            assert_eq!(
+                events
+                    .first()
+                    .map(|event| event.tags["upstream_client"].as_str()),
+                reported_client
+            );
+        }
+        // Unthrottle, or the backend 413 test sees its report dropped.
+        super::HEADROOM_BODY_LIMIT_LAST_REPORTED.store(0, Ordering::Relaxed);
     }
 
     #[test]

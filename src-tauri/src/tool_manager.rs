@@ -2118,7 +2118,7 @@ fn receipt_requires_atomic_rebuild(previous_version: &str) -> bool {
     }
 }
 const RTK_VERSION: &str = "1.3.0";
-const MARKITDOWN_PINNED_VERSION: &str = "0.1.9";
+const MARKITDOWN_PINNED_VERSION: &str = "0.1.10";
 const SERENA_PINNED_VERSION: &str =
     serena_pinned_version(cfg!(all(target_os = "macos", target_arch = "x86_64")));
 
@@ -2147,7 +2147,7 @@ const fn serena_pinned_version(intel_mac: bool) -> &'static str {
 /// symbol query failed after a clean install, so uv lives in serena's venv and
 /// the MCP entry points `UVX` at it.
 const SERENA_UV_PINNED_VERSION: &str = "0.12.23";
-const CONTEXT7_PINNED_VERSION: &str = "4.7.1";
+const CONTEXT7_PINNED_VERSION: &str = "4.9.7";
 /// Context7's own hosted MCP server. The server ignores `via=headroom`; it is
 /// how uninstall tells this entry from one a user added by hand, which
 /// Context7's own docs tell them to do.
@@ -3037,6 +3037,21 @@ pub struct ToolManager {
     /// When `rtk gain` last failed to run, so a blocked rtk is not retried on
     /// every Home poll (see `rtk_gain_output`).
     rtk_gain_failed_at: Arc<Mutex<Option<Instant>>>,
+    /// Set when a running process kept the signed runtime swap from moving
+    /// the live runtime aside: this process runs the runtime that is there,
+    /// and a later launch swaps (RUST-A8).
+    signed_swap_deferred: Arc<AtomicBool>,
+}
+
+/// A denied move or cleanup blocked the signed runtime swap before it
+/// published the new runtime. Windows may refuse either while a file is open.
+#[derive(Debug)]
+struct SignedRuntimeSwapBlocked;
+
+impl std::fmt::Display for SignedRuntimeSwapBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("access denied during the signed runtime swap")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3439,6 +3454,7 @@ impl ToolManager {
             plugin_latest_cache: Arc::new(Mutex::new(None)),
             first_backend_start: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             rtk_gain_failed_at: Arc::new(Mutex::new(None)),
+            signed_swap_deferred: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -3709,7 +3725,10 @@ impl ToolManager {
     }
 
     fn signed_runtime_generation_matches(&self, generation: &str) -> bool {
-        crate::state::read_state_file(&self.runtime.runtime_dir.join("SIGNED_RUNTIME_GENERATION"))
+        self.signed_swap_deferred.load(Ordering::Acquire)
+            || crate::state::read_state_file(
+                &self.runtime.runtime_dir.join("SIGNED_RUNTIME_GENERATION"),
+            )
             .is_ok_and(|installed| {
                 std::str::from_utf8(&installed).is_ok_and(|value| value.trim() == generation)
             })
@@ -3720,6 +3739,14 @@ impl ToolManager {
     /// ended with the runtime gone (AV killed `headroom mcp install` with exit
     /// 0x4B494C4C, "KILL", 10s earlier) and the event could not say which file.
     pub fn missing_runtime_marker(&self) -> Option<&'static str> {
+        self.missing_runtime_file().or_else(|| {
+            signed_windows_runtime_generation()
+                .filter(|generation| !self.signed_runtime_generation_matches(generation))
+                .map(|_| "signed Windows runtime")
+        })
+    }
+
+    fn missing_runtime_file(&self) -> Option<&'static str> {
         // The base interpreter counts too, not just the venv. A venv's
         // `Scripts/python.exe` is a redirector stub that execs the interpreter
         // recorded in `pyvenv.cfg`; deleting `runtime/python` (AV quarantine,
@@ -3746,10 +3773,6 @@ impl ToolManager {
             Some("base interpreter or its stdlib")
         } else if !self.runtime.venv_dir.join("pyvenv.cfg").exists() {
             Some("pyvenv.cfg")
-        } else if signed_windows_runtime_generation()
-            .is_some_and(|generation| !self.signed_runtime_generation_matches(&generation))
-        {
-            Some("signed Windows runtime")
         } else {
             None
         }
@@ -3984,7 +4007,19 @@ impl ToolManager {
             };
             if let Some((detail, pid)) = occupant {
                 let try_bind = |port: u16| TcpListener::bind(("127.0.0.1", port)).is_ok();
-                match backend_port::select_fallback(detail.clone(), pid, try_bind) {
+                // A reserved range (Hyper-V, WSL2, Docker) can cover 6768-6790
+                // whole, so the backend never started (RUST-PN, 10013 on all
+                // 23): take a port the OS picks, which is never a reserved one.
+                let selected = backend_port::select_fallback(detail.clone(), pid, try_bind)
+                    .or_else(|all| match backend_port::os_assigned() {
+                        Some(port) => Ok(SelectedFallback {
+                            port,
+                            original_occupant: all.original_occupant,
+                            original_pid: all.original_pid,
+                        }),
+                        None => Err(all),
+                    });
+                match selected {
                     Ok(SelectedFallback {
                         port,
                         original_occupant,
@@ -5807,7 +5842,11 @@ impl ToolManager {
         F: FnMut(BootstrapStepUpdate),
     {
         if signed_windows_runtime_sha().is_some() {
-            self.install_signed_windows_runtime(progress)?;
+            if let Err(err) = self.install_signed_windows_runtime(progress) {
+                if !self.defer_signed_runtime_swap(&err) {
+                    return Err(err);
+                }
+            }
             return Ok(self.runtime.clone());
         }
         // Persist every milestone to the attempt marker. If this attempt dies
@@ -5927,6 +5966,29 @@ impl ToolManager {
             .join(format!("windows-signed-runtime-{sha}.tar.gz"))
     }
 
+    /// RUST-A8: keep serving from an intact runtime if a locked file blocks
+    /// a swap. A later launch can retry after the lock is released.
+    fn defer_signed_runtime_swap(&self, err: &anyhow::Error) -> bool {
+        if !err.is::<SignedRuntimeSwapBlocked>() {
+            return false;
+        }
+        if let Some(missing) = self.missing_runtime_file() {
+            log::info!("signed runtime swap not deferred: {missing} is missing");
+            return false;
+        }
+        self.signed_swap_deferred.store(true, Ordering::Release);
+        log::info!("signed runtime swap deferred to a later launch: {err:#}");
+        // Info, own issue: a host that never gets to swap shows up here.
+        sentry::with_scope(
+            |scope| {
+                scope.set_fingerprint(Some(["signed_runtime_swap_deferred"].as_slice()));
+                scope.set_extra("error_chain", format!("{err:#}").into());
+            },
+            || sentry::capture_message("signed_runtime_swap_deferred", sentry::Level::Info),
+        );
+        true
+    }
+
     /// Release builds on Windows unpack the CI-signed environment. Creating a
     /// venv or running pip here would generate unsigned PE files on the user's
     /// machine and defeat Smart App Control compatibility.
@@ -5999,12 +6061,7 @@ impl ToolManager {
         );
         crate::client_adapters::atomic_write(&staging.join("venv/pyvenv.cfg"), pyvenv.as_bytes())?;
 
-        crate::state::kill_venv_lock_holders(&self.runtime.venv_dir);
         let marker = self.runtime.runtime_dir.join("SIGNED_RUNTIME_GENERATION");
-        if marker.exists() {
-            std::fs::remove_file(&marker)
-                .with_context(|| format!("removing {}", marker.display()))?;
-        }
         let old_python = self.runtime.runtime_dir.join("python.signed-backup");
         let old_venv = self.runtime.runtime_dir.join("venv.signed-backup");
         // A dir cannot be renamed or removed while a process runs from it, and
@@ -6031,13 +6088,13 @@ impl ToolManager {
         ] {
             if backup.exists() {
                 if live.exists() {
-                    if let Err(err) = Self::retry_fs("clearing old runtime backup", || {
-                        std::fs::remove_dir_all(backup)
+                    if let Err(err) = signed_runtime_swap_step("clearing old", backup, || {
+                        Self::retry_fs("clearing old runtime backup", || {
+                            clear_stale_runtime_backup(backup)
+                        })
                     }) {
                         // RUST-A8 on 0.9.69: a stale backup refused removal
                         // on every launch, and nothing said what held it.
-                        let err = anyhow::Error::new(err)
-                            .context(format!("clearing old {}", backup.display()));
                         let interpreter = if backup == &old_python {
                             backup.join("python.exe")
                         } else {
@@ -6054,14 +6111,21 @@ impl ToolManager {
                 }
             }
         }
+        crate::state::kill_venv_lock_holders(&self.runtime.venv_dir);
+        if marker.exists() {
+            std::fs::remove_file(&marker)
+                .with_context(|| format!("removing {}", marker.display()))?;
+        }
         for (live, backup) in [
             (&self.runtime.python_dir, &old_python),
             (&self.runtime.venv_dir, &old_venv),
         ] {
             if live.exists() {
-                if let Err(err) = Self::retry_fs("backing up previous runtime", || {
-                    // direct-write: atomically move a Headroom-owned runtime directory for rollback.
-                    std::fs::rename(live, backup)
+                if let Err(err) = signed_runtime_swap_step("backing up previous", live, || {
+                    Self::retry_fs("backing up previous runtime", || {
+                        // direct-write: atomically move a Headroom-owned runtime directory for rollback.
+                        std::fs::rename(live, backup)
+                    })
                 }) {
                     for (path, old) in [
                         (&self.runtime.python_dir, &old_python),
@@ -6072,8 +6136,6 @@ impl ToolManager {
                             let _ = std::fs::rename(old, path);
                         }
                     }
-                    let err = anyhow::Error::new(err)
-                        .context(format!("backing up previous {}", live.display()));
                     let interpreter = if *live == self.runtime.python_dir {
                         self.runtime.standalone_python()
                     } else {
@@ -6160,10 +6222,12 @@ impl ToolManager {
         let generation = signed_windows_runtime_generation()
             .context("signed Windows runtime has no pinned generation")?;
         crate::client_adapters::atomic_write(&marker, generation.as_bytes())?;
+        self.signed_swap_deferred.store(false, Ordering::Release);
         let _ = std::fs::remove_dir_all(&staging);
         for backup in [&old_python, &old_venv] {
             let _ = std::fs::remove_dir_all(backup);
         }
+        sweep_parked_runtime_backups(&self.runtime.runtime_dir);
         self.prune_downloads(
             "windows-signed-runtime-",
             &format!("windows-signed-runtime-{sha}."),
@@ -6515,6 +6579,22 @@ impl ToolManager {
     /// `managed_venv_has_pip`, so the next launch treats it as absent and
     /// re-runs this whole function.
     fn create_managed_venv(&self) -> Result<()> {
+        // `venv` keeps an interpreter link that no longer resolves (it skips
+        // any existing symlink), so ensurepip below died with ENOENT on every
+        // attempt (RUST-YX). Dropping the dead links lets it write fresh ones.
+        let bin = self.runtime.venv_dir.join(bin_subdir());
+        for entry in std::fs::read_dir(&bin).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_name().to_string_lossy().starts_with("python") && !path.exists() {
+                log::info!(
+                    "[tool_manager] dropping dead venv interpreter link {} -> {:?}",
+                    path.display(),
+                    std::fs::read_link(&path).ok()
+                );
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+
         run_python_command(
             &self.runtime.standalone_python(),
             &[
@@ -6532,6 +6612,19 @@ impl ToolManager {
         // removal fails, the `pip --version` check below still decides.
         if let Err(err) = remove_venv_pip(&self.runtime.managed_python()) {
             log::info!("[tool_manager] could not clear the venv's old pip: {err:#}");
+        }
+
+        // If the link still dangles, the base went away under this install;
+        // say so instead of a bare ENOENT from the spawn below.
+        let python = self.runtime.managed_python();
+        if !python.exists() {
+            bail!(
+                "{} does not resolve after creating the virtualenv (links to {:?}; base \
+                 interpreter present: {})",
+                python.display(),
+                std::fs::read_link(&python).ok(),
+                self.runtime.standalone_python().exists()
+            );
         }
 
         run_python_command(
@@ -13947,6 +14040,37 @@ fn download_progress_step(
     }
 }
 
+/// A 206 response is usable only if its single byte range starts where the
+/// staged file ends. A proxy can return a cached slice for a different offset.
+fn download_range_matches(response: &reqwest::blocking::Response, offset: u64) -> bool {
+    fn parse(value: &str) -> Option<(u64, u64)> {
+        let (unit, range) = value.split_once(' ')?;
+        let (bounds, total) = range.split_once('/')?;
+        let (start, end) = bounds.split_once('-')?;
+        let start = start.parse::<u64>().ok()?;
+        let end = end.parse::<u64>().ok()?.checked_add(1)?;
+        if !unit.eq_ignore_ascii_case("bytes")
+            || end <= start
+            || (total != "*" && total.parse::<u64>().ok()? < end)
+        {
+            return None;
+        }
+        Some((start, end))
+    }
+
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|header| parse(header.to_str().ok()?))
+        .is_some_and(|(start, end)| {
+            offset > 0
+                && start == offset
+                && response
+                    .content_length()
+                    .is_none_or(|len| len == end - start)
+        })
+}
+
 /// Download `url` to `destination` with an optional progress callback.
 ///
 /// The callback receives `(downloaded_bytes, total_bytes)` and is called at
@@ -13995,35 +14119,83 @@ where
     let tmp_path = destination.with_extension("partial");
     const MAX_ATTEMPTS: u32 = 5;
     let mut last_err = anyhow::anyhow!("no attempts made");
+    let _ = std::fs::remove_file(&tmp_path);
+    let mut keep_partial = false;
 
     for attempt in 0..MAX_ATTEMPTS {
         if attempt > 0 {
             // 2s, 4s, 8s, 16s between attempts.
             std::thread::sleep(Duration::from_secs(1u64 << attempt));
         }
-        let _ = std::fs::remove_file(&tmp_path);
-
+        // RUST-GV: a network that drops long transfers (10054, EOF, TLS
+        // decrypt errors) failed all five restarts from zero, so a body cut
+        // mid-stream keeps its bytes and the next attempt asks for the rest.
+        // Only with a sha256 to verify the joined file against.
         let result = (|| -> Result<()> {
-            let mut response = client
-                .get(url)
+            let offset = if keep_partial {
+                std::fs::metadata(&tmp_path).map_or(0, |m| m.len())
+            } else {
+                0
+            };
+            // If a proxy keeps failing range requests before the body, give
+            // the last attempt a full GET. A cut body below can still keep
+            // its bytes for that attempt.
+            keep_partial &= attempt + 2 < MAX_ATTEMPTS;
+            let mut request = client.get(url);
+            if offset > 0 {
+                request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+            }
+            let response = request
                 .send()
-                .with_context(|| format!("downloading {}", url))?
+                .with_context(|| format!("downloading {}", url))?;
+            // A transport failure or transient HTTP error before the body
+            // leaves the saved prefix intact. A rejected range (such as 416)
+            // clears it so the next attempt starts with a full request.
+            keep_partial &= response.status().is_server_error()
+                || matches!(
+                    response.status(),
+                    reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
+                );
+            let mut response = response
                 .error_for_status()
                 .with_context(|| format!("downloading {}", url))?;
 
-            let total_bytes = response.content_length();
-            // direct-write: download staging in Headroom's cache, sha256-verified before the rename
-            let mut file = std::fs::File::create(&tmp_path)
-                .with_context(|| format!("creating {}", tmp_path.display()))?;
             let mut hasher = Sha256::new();
+            let resumed = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+            if resumed && !download_range_matches(&response, offset) {
+                bail!("unexpected Content-Range downloading {url} at byte {offset}");
+            }
+            let mut file = if resumed {
+                std::io::copy(
+                    &mut std::fs::File::open(&tmp_path)
+                        .with_context(|| format!("opening {}", tmp_path.display()))?,
+                    &mut hasher,
+                )
+                .with_context(|| format!("hashing {}", tmp_path.display()))?;
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&tmp_path)
+                    .with_context(|| format!("opening {}", tmp_path.display()))?
+            } else {
+                // direct-write: download staging in Headroom's cache, sha256-verified before the rename
+                std::fs::File::create(&tmp_path)
+                    .with_context(|| format!("creating {}", tmp_path.display()))?
+            };
+            let mut downloaded: u64 = if resumed { offset } else { 0 };
+            let total_bytes = response.content_length().map(|n| n + downloaded);
             let mut buf = vec![0u8; 64 * 1024];
-            let mut downloaded: u64 = 0;
-            on_progress(0, total_bytes);
-            publish_inflight_download(url, 0, total_bytes);
+            on_progress(downloaded, total_bytes);
+            publish_inflight_download(url, downloaded, total_bytes);
             let mut last_emit = Instant::now();
 
             loop {
-                let n = response.read(&mut buf).context("reading download body")?;
+                let n = match response.read(&mut buf) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        keep_partial = expected_sha256.is_some();
+                        return Err(anyhow::Error::new(e).context("reading download body"));
+                    }
+                };
                 if n == 0 {
                     break;
                 }
@@ -14073,7 +14245,12 @@ where
 
         match result {
             Ok(()) => return Ok(()),
-            Err(e) => last_err = e,
+            Err(e) => {
+                if !keep_partial {
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+                last_err = e;
+            }
         }
     }
 
@@ -16117,9 +16294,9 @@ fn http_status_code_in(lower: &str) -> Option<u16> {
 /// SciPy files, customer report 2026-11-06). Kompress still loads, so nothing
 /// else reports it; this counts the machines that would need a signed runtime.
 fn report_sklearn_blocked(cause: &str) {
-    let cause: String = cause.trim().chars().take(300).collect();
+    let (kind, cause) = sklearn_block_summary(cause);
     sentry::with_scope(
-        |scope| scope.set_fingerprint(Some(["sklearn-blocked"].as_slice())),
+        |scope| scope.set_fingerprint(Some(["sklearn-blocked", kind].as_slice())),
         || {
             sentry::capture_message(
                 &format!("sklearn would not import, so Kompress loaded without it: {cause}"),
@@ -16128,6 +16305,28 @@ fn report_sklearn_blocked(cause: &str) {
         },
     );
     log::info!("sklearn would not import in the last backend: {cause}");
+}
+
+/// The fingerprint kind of a sklearn import failure, and its cause kept to
+/// ~1000 chars by cutting the middle: macOS dlopen names the reason after
+/// three long paths, and a 300-char head cut lost it on every Mac (RUST-VX,
+/// which also mixed Windows App Control and one host's broken bytecode).
+fn sklearn_block_summary(cause: &str) -> (&'static str, String) {
+    let cause = cause.trim();
+    let kind = if cause.contains("Application Control policy") {
+        "app-control"
+    } else if cause.contains("dlopen(") {
+        "dlopen"
+    } else {
+        "other"
+    };
+    let chars: Vec<char> = cause.chars().collect();
+    if chars.len() <= 1000 {
+        return (kind, cause.to_string());
+    }
+    let head: String = chars[..200].iter().collect();
+    let tail: String = chars[chars.len() - 800..].iter().collect();
+    (kind, format!("{head} ... {tail}"))
 }
 
 /// Report a direct-wheel download that fell back to the pip index.
@@ -16519,6 +16718,59 @@ fn sharing_violation_holders(evidence: &str) -> Option<String> {
             holders.join("; ")
         }
     })
+}
+
+const PARKED_BACKUP_MARK: &str = ".stale-";
+
+fn signed_runtime_swap_step(
+    action: &str,
+    path: &Path,
+    step: impl FnOnce() -> std::io::Result<()>,
+) -> Result<()> {
+    step().map_err(|err| {
+        let denied = crate::client_adapters::is_transient_denied(&err);
+        let err = anyhow::Error::new(err).context(format!("{action} {}", path.display()));
+        if denied {
+            err.context(SignedRuntimeSwapBlocked)
+        } else {
+            err
+        }
+    })
+}
+
+/// Removes a stale signed-runtime backup, or parks it under a unique name when
+/// a process still running from it keeps its exe undeletable (RUST-A8/FZ on
+/// 0.9.70: one held backup failed every install until VS Code closed). The
+/// rename that made it a backup worked with that process running, so moving it
+/// aside does too and frees the name for this swap.
+fn clear_stale_runtime_backup(backup: &Path) -> std::io::Result<()> {
+    let Err(err) = std::fs::remove_dir_all(backup) else {
+        return Ok(());
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis());
+    let mut parked = backup.as_os_str().to_owned();
+    parked.push(format!("{PARKED_BACKUP_MARK}{stamp}"));
+    // direct-write: park a Headroom-owned runtime backup that a running process holds.
+    std::fs::rename(backup, &parked).map_err(|_| err)
+}
+
+/// Best-effort removal of backups `clear_stale_runtime_backup` parked; one
+/// still held stays for the next install.
+fn sweep_parked_runtime_backups(runtime_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(runtime_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .contains(&format!(".signed-backup{PARKED_BACKUP_MARK}"))
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// `winproc::file_holders` where it exists; `None` elsewhere.
@@ -20687,6 +20939,31 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
     }
 
     #[test]
+    fn sklearn_block_summary_keeps_the_dlopen_reason_and_splits_by_kind() {
+        let path = format!(
+            "~/Library/{}/sklearn/utils/_isfinite.cpython-312-darwin.so",
+            "x".repeat(300)
+        );
+        let cause = format!(
+            "ImportError: dlopen({path}, 0x0002): tried: '{path}' (no such file), '/System/Volumes/Preboot/Cryptexes/OS{path}' (no such file), '{path}' (library load disallowed by system policy)"
+        );
+        let (kind, text) = super::sklearn_block_summary(&cause);
+        assert_eq!(kind, "dlopen");
+        assert!(text.starts_with("ImportError: dlopen("), "{text}");
+        assert!(
+            text.ends_with("(library load disallowed by system policy)"),
+            "{text}"
+        );
+        assert!(text.chars().count() < 1010, "{}", text.chars().count());
+        let blocked = "ImportError: DLL load failed while importing _ckdtree: An Application Control policy has blocked this file.";
+        assert_eq!(
+            super::sklearn_block_summary(blocked),
+            ("app-control", blocked.to_string())
+        );
+        assert_eq!(super::sklearn_block_summary(" IndexError: x\n").0, "other");
+    }
+
+    #[test]
     fn wheel_download_failure_category_splits_causes_not_urls() {
         // RUST-22: one condition, a new Sentry issue per wheel version and
         // platform, because the URL was the message.
@@ -24420,6 +24697,8 @@ Always run the linter first.
             include_str!("../../.github/workflows/release-windows-download.yml"),
         ] {
             assert!(workflow.contains("./scripts/publish-windows-signed-runtime.sh"));
+            // Main re-signed ~690 files for every runtime staging had signed.
+            assert!(workflow.contains("./scripts/publish-windows-signed-runtime.sh reuse"));
             assert!(
                 !workflow.contains("tauri.signed-windows.conf.json"),
                 "the installer must not bundle the runtime"
@@ -24528,6 +24807,45 @@ Always run the linter first.
         assert_eq!(manager.missing_runtime_marker(), Some("venv READY flag"));
         fs::remove_file(&landmark).expect("remove landmark");
         assert!(!runtime.standalone_runtime_intact());
+    }
+
+    #[test]
+    fn a_locked_signed_runtime_backup_defers_the_swap_only_while_the_runtime_works() {
+        let (root, runtime, manager) = seed_test_runtime("signed-swap-deferred");
+        let generation = "2:python-sha:wheel-sha:lock-sha";
+        let backup = runtime.runtime_dir.join("python.signed-backup");
+        let held = super::signed_runtime_swap_step("clearing old", &backup, || {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        })
+        .unwrap_err();
+        fs::write(runtime.ready_flag(), b"").unwrap();
+        assert!(
+            !manager.defer_signed_runtime_swap(&held),
+            "a runtime missing its interpreter cannot run in the meantime"
+        );
+        assert!(manager.runtime_recovery_needed(Some(generation)));
+
+        for marker in [runtime.managed_python(), runtime.standalone_python()] {
+            fs::create_dir_all(marker.parent().unwrap()).unwrap();
+            fs::write(marker, b"").unwrap();
+        }
+        seed_stdlib_landmark(&runtime);
+        fs::write(runtime.venv_dir.join("pyvenv.cfg"), b"").unwrap();
+        assert!(manager.runtime_recovery_needed(Some(generation)));
+
+        let damaged = super::signed_runtime_swap_step("clearing old", &backup, || {
+            Err(std::io::Error::other("filesystem I/O failed"))
+        })
+        .unwrap_err();
+        assert!(!manager.defer_signed_runtime_swap(&damaged));
+        assert!(manager.runtime_recovery_needed(Some(generation)));
+
+        assert!(manager.defer_signed_runtime_swap(&held));
+        assert!(
+            !manager.runtime_recovery_needed(Some(generation)),
+            "the old runtime runs until a later launch swaps"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -24990,6 +25308,25 @@ Always run the linter first.
         );
         assert!(!super::lock_entries_named(lock, "pydantic-settings").is_empty());
         assert!(super::lock_entries_named(lock, "pydantic-extra").is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)] // exercises a fake shell-script binary; Windows cannot exec it
+    fn create_managed_venv_replaces_a_dead_interpreter_link() {
+        let (_root, runtime, manager) = seed_test_runtime("venv-dead-link");
+        // Like real venv: `ln -s` refuses to replace an existing (even dead) link.
+        write_executable(
+            &runtime.standalone_python(),
+            "#!/bin/sh\nif [ \"$1 $2\" = \"-m venv\" ]; then ln -s \"$0\" \"$4/bin/python3\"; fi\nexit 0\n",
+        );
+        let python = runtime.managed_python();
+        fs::create_dir_all(python.parent().unwrap()).expect("venv bin");
+        std::os::unix::fs::symlink("/nonexistent/python3", &python).expect("dead link");
+
+        manager
+            .create_managed_venv()
+            .expect("the dead link is replaced, so ensurepip can start");
+        assert!(python.exists(), "venv python resolves again");
     }
 
     #[test]
@@ -26257,6 +26594,123 @@ Always run the linter first.
         assert_eq!(
             super::fetch_serena_output_tokens(&format!("http://127.0.0.1:{dead_port}")),
             None
+        );
+    }
+
+    // Promise 10 bytes, send 4, hang up.
+    const CUT_DOWNLOAD: &str =
+        "HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\n0123";
+    const COMPLETE_DOWNLOAD: &str =
+        "HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\n0123456789";
+    const UNAVAILABLE_DOWNLOAD: &str =
+        "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+    fn check_scripted_download<const N: usize>(
+        responses: [&'static str; N],
+        expected_ranges: [Option<&str>; N],
+    ) {
+        use std::io::BufRead;
+
+        let body: &[u8] = b"0123456789";
+        let sha = super::sha256_bytes(body);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let mut ranges = Vec::new();
+            for response in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("timeout");
+                let mut range = None;
+                for line in std::io::BufReader::new(&stream).lines() {
+                    let line = line.expect("read request header");
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("range") {
+                            range = Some(value.trim().to_owned());
+                        }
+                    }
+                }
+                ranges.push(range);
+                std::io::Write::write_all(&mut stream, response.as_bytes()).expect("write");
+            }
+            ranges
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("python.tar.gz");
+        super::download_to_path_with_progress(
+            &format!("http://127.0.0.1:{port}/python.tar.gz"),
+            &dest,
+            Some(&sha),
+            |_, _| {},
+        )
+        .expect("resumed download");
+        assert_eq!(fs::read(&dest).expect("read"), body);
+        assert_eq!(
+            server.join().expect("server"),
+            expected_ranges.map(|range| range.map(str::to_owned))
+        );
+    }
+
+    /// RUST-GV: a body cut mid-stream resumes with a Range request instead of
+    /// restarting from zero, and the joined file still verifies.
+    #[test]
+    fn a_download_cut_mid_body_resumes_from_the_partial() {
+        check_scripted_download(
+            [
+                CUT_DOWNLOAD,
+                "HTTP/1.1 206 Partial Content\r\ncontent-length: 6\r\ncontent-range: bytes 4-9/10\r\nconnection: close\r\n\r\n456789",
+            ],
+            [None, Some("bytes=4-")],
+        );
+    }
+
+    #[test]
+    fn a_download_retains_its_partial_through_failed_range_requests() {
+        check_scripted_download(
+            [
+                CUT_DOWNLOAD,
+                "", // Disconnect before sending response headers.
+                UNAVAILABLE_DOWNLOAD,
+                COMPLETE_DOWNLOAD,
+            ],
+            [None, Some("bytes=4-"), Some("bytes=4-"), Some("bytes=4-")],
+        );
+    }
+
+    #[test]
+    fn a_download_tries_a_full_request_after_repeated_range_failures() {
+        check_scripted_download(
+            [
+                CUT_DOWNLOAD,
+                UNAVAILABLE_DOWNLOAD,
+                UNAVAILABLE_DOWNLOAD,
+                UNAVAILABLE_DOWNLOAD,
+                COMPLETE_DOWNLOAD,
+            ],
+            [
+                None,
+                Some("bytes=4-"),
+                Some("bytes=4-"),
+                Some("bytes=4-"),
+                None,
+            ],
+        );
+    }
+
+    #[test]
+    fn a_download_restarts_after_a_misaligned_range_response() {
+        check_scripted_download(
+            [
+                CUT_DOWNLOAD,
+                // This reply starts at byte 2 instead of byte 4 and is itself cut short.
+                "HTTP/1.1 206 Partial Content\r\ncontent-length: 8\r\ncontent-range: bytes 2-9/10\r\nconnection: close\r\n\r\n23",
+                COMPLETE_DOWNLOAD,
+            ],
+            [None, Some("bytes=4-"), None],
         );
     }
 
@@ -30449,6 +30903,84 @@ exit 0
             std::io::ErrorKind::PermissionDenied
         );
         assert_eq!(attempts.get(), 5, "bounded at ATTEMPTS");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_held_runtime_backup_is_parked_then_swept() {
+        // RUST-A8/FZ: a process running from the old runtime keeps a file in
+        // it undeletable while the dir stays renamable; a read-only subdir
+        // models that.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backup = dir.path().join("python.signed-backup");
+        let lib = backup.join("Lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("os.py"), b"").unwrap();
+        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        super::clear_stale_runtime_backup(&backup).expect("parked, not an install failure");
+        assert!(!backup.exists(), "the name is free for this swap");
+        let parked: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(parked.len(), 1);
+        super::sweep_parked_runtime_backups(dir.path());
+        assert!(parked[0].exists(), "a held one waits for the next install");
+        std::fs::set_permissions(
+            parked[0].join("Lib"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        super::sweep_parked_runtime_backups(dir.path());
+        assert!(!parked[0].exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_runtime_backup_with_a_running_exe_is_parked_then_swept() {
+        // RUST-A8/FZ as users hit it: an old interpreter still runs from the
+        // backup, so its exe will not delete. A copied cmd.exe stands in.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backup = dir.path().join("python.signed-backup");
+        std::fs::create_dir_all(&backup).unwrap();
+        let exe = backup.join("python.exe");
+        let system = std::env::var_os("SystemRoot").expect("SystemRoot");
+        std::fs::copy(Path::new(&system).join("System32").join("cmd.exe"), &exe).unwrap();
+        let mut held = crate::proc::command(&exe)
+            .args(["/c", "ping", "-n", "60", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the stand-in interpreter");
+
+        let cleared = super::clear_stale_runtime_backup(&backup);
+        let parked: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        let _ = held.kill();
+        let _ = held.wait();
+        cleared.expect("parked, not an install failure");
+        assert!(!backup.exists(), "the name is free for this swap");
+        assert_eq!(
+            parked.len(),
+            1,
+            "removal failed, so it was parked: {parked:?}"
+        );
+
+        // The image can stay mapped briefly after exit.
+        for _ in 0..40 {
+            super::sweep_parked_runtime_backups(dir.path());
+            if !parked[0].exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        panic!("parked backup survived its holder: {}", parked[0].display());
     }
 
     #[test]

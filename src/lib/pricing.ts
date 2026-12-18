@@ -149,18 +149,43 @@ export const LAST_PAID_ACCOUNT_KEY = "headroom.lastPaidAccount";
 export function withLastPaidAccount(status: HeadroomPricingStatus): HeadroomPricingStatus {
   try {
     if (status.account || !status.authenticated) {
-      if (status.account?.subscriptionActive) {
+      if (status.authenticated && status.account?.subscriptionActive) {
         localStorage.setItem(LAST_PAID_ACCOUNT_KEY, JSON.stringify(status.account));
       } else {
         localStorage.removeItem(LAST_PAID_ACCOUNT_KEY);
       }
       return status;
     }
-    const cached = status.accountSyncError ? localStorage.getItem(LAST_PAID_ACCOUNT_KEY) : null;
-    return cached ? { ...status, account: JSON.parse(cached) } : status;
+    const email = status.lastAccountEmail?.trim().toLowerCase();
+    if (!status.accountSyncError || !email) {
+      return status;
+    }
+    const cached = localStorage.getItem(LAST_PAID_ACCOUNT_KEY);
+    const account: HeadroomPricingStatus["account"] = cached ? JSON.parse(cached) : null;
+    if (account?.subscriptionEndsAt && Date.parse(account.subscriptionEndsAt) <= Date.now()) {
+      return status;
+    }
+    if (account?.subscriptionActive === true && account.email.trim().toLowerCase() === email) {
+      return { ...status, account };
+    }
+    return status;
   } catch {
     return status;
   }
+}
+
+/// The plan view's note while the account is not synced: the sync error, or
+/// "Syncing" before the first answer. Shown over a plan `withLastPaidAccount`
+/// kept on screen too (Rust never sends an account with a sync error), so a
+/// paying user behind a blocking proxy still hears that their network answered.
+export function accountSyncNote(status: HeadroomPricingStatus): string | null {
+  if (!status.authenticated) {
+    return null;
+  }
+  if (status.accountSyncError) {
+    return status.accountSyncError;
+  }
+  return status.account ? null : "Headroom account connected. Syncing your trial and plan details...";
 }
 
 /// Orders one window's pricing-status writes so a slow fetch cannot overwrite

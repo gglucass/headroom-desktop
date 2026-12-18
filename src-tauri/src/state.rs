@@ -4003,6 +4003,27 @@ impl AppState {
         std::thread::sleep(std::time::Duration::from_millis(1500));
     }
 
+    /// A pool timeout is a reason to stop the backend we observed, provided
+    /// another lifecycle transition has not already taken over.
+    pub(crate) fn stop_headroom_for_pool_wedge(&self, observed_pid: Option<u32>) -> bool {
+        let Some(_lifecycle_guard) = self.lifecycle_lock.try_lock() else {
+            return false;
+        };
+        use std::sync::atomic::Ordering::Acquire;
+        if crate::SHUTTING_DOWN.load(Acquire)
+            || self.runtime_is_paused()
+            || self.runtime_is_starting()
+            || self.runtime_upgrade_in_progress()
+            || self.upgrade_install_blocks_spawn()
+            || self.proxy_bypass.load(Acquire)
+            || self.headroom_process.lock().as_ref().map(Child::id) != observed_pid
+        {
+            return false;
+        }
+        self.stop_headroom_inner(true);
+        true
+    }
+
     #[track_caller]
     pub fn stop_headroom(&self) {
         if *self.runtime_upgrade_in_progress.lock() {
@@ -4027,6 +4048,10 @@ impl AppState {
                 );
                 None
             });
+        self.stop_headroom_inner(_lifecycle_guard.is_some());
+    }
+
+    fn stop_headroom_inner(&self, lock_held: bool) {
         // Without the lock, another lifecycle transition in THIS app is mid-
         // spawn, and its child is exactly what the sweep below would match:
         // it has our pid as parent and has not bound the port yet. Reap only
@@ -4041,7 +4066,6 @@ impl AppState {
         // variant) still escapes; it has ~100ms before exit to get there. A
         // SHUTTING_DOWN bail before `command.spawn()` closes it, once start
         // failures during quit stop reporting to Sentry.
-        let lock_held = _lifecycle_guard.is_some();
         let reap_own_children =
             lock_held || crate::SHUTTING_DOWN.load(std::sync::atomic::Ordering::Acquire);
         // `starting` belongs to the transition holding the lifecycle lock. An
