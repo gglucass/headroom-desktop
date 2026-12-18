@@ -2747,8 +2747,8 @@ const RTK_SHA256_WINDOWS_X86_64: &str =
 /// sign-windows-rtk.yml). Smart App Control blocks the unsigned rtk.exe
 /// (customer report 2026-12-03). An rtk bump must re-sign before it ships.
 const RTK_SIGNED_WINDOWS_X86_64: (&str, &str) = (
-    "1.2.0",
-    "2acec95800bc9f1aa5a302ffb0963f61452fca0c7d734bc18928b43dc6983fb4",
+    "1.3.0",
+    "46a5e247517b54faf822df27cc99ed4b716f7a9a51dcb7b70121e72f12be1652",
 );
 const PYTHON_STANDALONE_RELEASE: &str = "20251014";
 const PYTHON_SHA256_MACOS_AARCH64: &str =
