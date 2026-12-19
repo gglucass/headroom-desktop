@@ -597,10 +597,11 @@ if _hd_sbg_flag.strip().lower() not in ("", "0", "false", "no", "off"):
 # 2.4 GB. The wheel shrinks only fastembed's arena, and only on macOS. When
 # onnxruntime first loads, every InferenceSession.run that brings no
 # RunOptions of its own gets `memory.enable_memory_arena_shrinkage`, so the
-# arena keeps its speed inside a run and frees its idle regions after it. A
-# process that never imports onnxruntime never pays for it. Windows only
-# (macOS and Linux run Headroom's models with the arena off); "1" also arms it
-# elsewhere. Exact-pin gated to 0.45.0. Kill switch: HEADROOM_ORT_ARENA_SHRINK=0.
+# arena keeps its speed inside a run and frees its idle regions after it. Only
+# sessions with the arena on get it: on one built with the arena off (rapidocr's
+# OCR models) the option fails every run with INVALID_ARGUMENT. A process that
+# never imports onnxruntime never pays for it. Windows only (macOS and Linux run
+# Headroom's models with the arena off); "1" also arms it elsewhere. Exact-pin gated to 0.45.0. Kill switch: HEADROOM_ORT_ARENA_SHRINK=0.
 _hd_oas_flag = _hd_os.environ.get("HEADROOM_ORT_ARENA_SHRINK", "").strip().lower()
 if (_hd_sys.platform == "win32" and _hd_oas_flag not in ("0", "false", "no", "off")) or _hd_oas_flag in (
     "1",
@@ -619,7 +620,9 @@ if (_hd_sys.platform == "win32" and _hd_oas_flag not in ("0", "false", "no", "of
                 run = ort.InferenceSession.run
 
                 def _hd_oas_run(self, output_names, input_feed, run_options=None):
-                    return run(self, output_names, input_feed, options if run_options is None else run_options)
+                    if run_options is None and getattr(self.get_session_options(), "enable_cpu_mem_arena", False):
+                        run_options = options
+                    return run(self, output_names, input_feed, run_options)
 
                 ort.InferenceSession.run = _hd_oas_run
 
@@ -19028,7 +19031,8 @@ with open(_p, encoding="utf-8") as _f:
 
     /// Windows-only by default, so "1" arms it on this machine: every run that
     /// brings no RunOptions gets arena shrinkage, one that brings its own keeps
-    /// them, and "0" leaves onnxruntime untouched.
+    /// them, a session with the arena off gets none (it would fail the run), and
+    /// "0" leaves onnxruntime untouched.
     #[test]
     fn ort_arena_shrink_behaves_against_the_installed_wheel() {
         let python =
@@ -19044,20 +19048,26 @@ with open(_p, encoding="utf-8") as _f:
 import base64, numpy as np, onnxruntime as ort
 model = base64.b64decode("CAg6NwoQCgF4EgF5IghJZGVudGl0eRIBZ1oPCgF4EgoKCAgBEgQKAggBYg8KAXkSCgoICAESBAoCCAFCBAoAEA0=")
 seen = []
-s = ort.InferenceSession(model, providers=["CPUExecutionProvider"])
-inner = s._sess
 class Wrap:
+    def __init__(self, inner):
+        self.inner = inner
     def __getattr__(self, name):
-        return getattr(inner, name)
+        return getattr(self.inner, name)
     def run(self, names, feed, options):
         try:
             seen.append(options and options.get_run_config_entry("memory.enable_memory_arena_shrinkage"))
         except RuntimeError:  # a RunOptions without the key
             seen.append("")
-        return inner.run(names, feed, options)
-s._sess = Wrap()
+        return self.inner.run(names, feed, options)
+def session(arena):
+    so = ort.SessionOptions()
+    so.enable_cpu_mem_arena = arena
+    s = ort.InferenceSession(model, so, providers=["CPUExecutionProvider"])
+    s._sess = Wrap(s._sess)
+    return s
+s, no_arena = session(True), session(False)
 x = {"x": np.array([2.0], dtype=np.float32)}
-print(ort.InferenceSession.run.__name__, s.run(None, x)[0][0], s.run(None, x, ort.RunOptions())[0][0], seen)
+print(ort.InferenceSession.run.__name__, s.run(None, x)[0][0], s.run(None, x, ort.RunOptions())[0][0], no_arena.run(None, x)[0][0], seen)
 "#;
         let run = |flag: &str| {
             crate::proc::command(&python)
@@ -19075,7 +19085,7 @@ print(ort.InferenceSession.run.__name__, s.run(None, x)[0][0], s.run(None, x, or
         );
         assert_eq!(
             String::from_utf8_lossy(&on.stdout).trim(),
-            "_hd_oas_run 2.0 2.0 ['cpu:0', '']"
+            "_hd_oas_run 2.0 2.0 2.0 ['cpu:0', '', None]"
         );
         let off = run("0");
         assert!(
@@ -19085,7 +19095,7 @@ print(ort.InferenceSession.run.__name__, s.run(None, x)[0][0], s.run(None, x, or
         );
         assert_eq!(
             String::from_utf8_lossy(&off.stdout).trim(),
-            "run 2.0 2.0 [None, '']"
+            "run 2.0 2.0 2.0 [None, '', None]"
         );
     }
 
