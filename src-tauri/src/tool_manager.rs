@@ -589,6 +589,74 @@ if _hd_sbg_flag.strip().lower() not in ("", "0", "false", "no", "off"):
     except Exception:
         pass
 
+# --- ORT arena hands memory back after each run (Windows, customer 12-18) -----
+# On Windows the wheel keeps ONNX Runtime's CPU arena on for every model
+# (`cpu_arena_enabled`: without it inference runs 2-3 orders of magnitude
+# slower, onnxruntime#11627), and an arena never shrinks: each session keeps
+# the largest working set it ever needed, so one busy Windows proxy held
+# 2.4 GB. The wheel shrinks only fastembed's arena, and only on macOS. When
+# onnxruntime first loads, every InferenceSession.run that brings no
+# RunOptions of its own gets `memory.enable_memory_arena_shrinkage`, so the
+# arena keeps its speed inside a run and frees its idle regions after it. A
+# process that never imports onnxruntime never pays for it. Windows only
+# (macOS and Linux run Headroom's models with the arena off); "1" also arms it
+# elsewhere. Exact-pin gated to 0.45.0. Kill switch: HEADROOM_ORT_ARENA_SHRINK=0.
+_hd_oas_flag = _hd_os.environ.get("HEADROOM_ORT_ARENA_SHRINK", "").strip().lower()
+if (_hd_sys.platform == "win32" and _hd_oas_flag not in ("0", "false", "no", "off")) or _hd_oas_flag in (
+    "1",
+    "true",
+    "yes",
+    "on",
+):
+    try:
+        import importlib.metadata as _hd_oas_meta
+
+        if _hd_oas_meta.version("headroom-ai") == "0.45.0":
+
+            def _hd_oas_patch(ort):
+                options = ort.RunOptions()
+                options.add_run_config_entry("memory.enable_memory_arena_shrinkage", "cpu:0")
+                run = ort.InferenceSession.run
+
+                def _hd_oas_run(self, output_names, input_feed, run_options=None):
+                    return run(self, output_names, input_feed, options if run_options is None else run_options)
+
+                ort.InferenceSession.run = _hd_oas_run
+
+            class _HdOrtArenaShrink:
+                @classmethod
+                def find_spec(cls, name, path=None, target=None):
+                    # Not one-shot here: the wheel probes find_spec("onnxruntime")
+                    # without importing it, which would use the hook up.
+                    if name != "onnxruntime":
+                        return None
+                    for finder in _hd_sys.meta_path:
+                        find = None if finder is cls else getattr(finder, "find_spec", None)
+                        spec = find(name, path, target) if find else None
+                        if spec is not None:
+                            break
+                    else:
+                        return None
+                    exec_module = getattr(spec.loader, "exec_module", None)
+                    if exec_module is None:
+                        return spec
+
+                    def _hd_oas_exec(module):
+                        exec_module(module)
+                        try:
+                            _hd_sys.meta_path.remove(cls)
+                            _hd_oas_patch(module)
+                        except Exception as exc:
+                            _hd_sys.stderr.write("WARNING:headroom.desktop:ORT arena shrinkage not armed: %r\n" % (exc,))
+
+                    spec.loader.exec_module = _hd_oas_exec
+                    return spec
+
+            _hd_sys.meta_path.insert(0, _HdOrtArenaShrink)
+            _hd_bound.add("ort_arena_shrink")
+    except Exception:
+        pass
+
 # --- Pre-bind stall dump (desktop diagnostic, RUST-P1) ------------------------
 # A backend that never binds its port is killed at the desktop's startup
 # timeout. On unix that kill starts with SIGABRT, so faulthandler leaves every
@@ -1972,6 +2040,7 @@ _HD_VENDORS = (
     "startup_stall_dump",
     "skip_wmi",
     "sklearn_block_guard",
+    "ort_arena_shrink",
 )
 if _hd_os.environ.get("HEADROOM_SDK") == "headroom-desktop-proxy" and _hd_sys.argv[:1] != ["-c"]:
     try:
@@ -18955,6 +19024,69 @@ with open(_p, encoding="utf-8") as _f:
         let out = run("1", "0");
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("Application Control"));
+    }
+
+    /// Windows-only by default, so "1" arms it on this machine: every run that
+    /// brings no RunOptions gets arena shrinkage, one that brings its own keeps
+    /// them, and "0" leaves onnxruntime untouched.
+    #[test]
+    fn ort_arena_shrink_behaves_against_the_installed_wheel() {
+        let python =
+            ManagedRuntime::bootstrap_root(&crate::storage::app_data_dir()).managed_python();
+        if !python.exists() || !installed_wheel_is_pinned(&python) {
+            eprintln!("skipping: no managed runtime on the {HEADROOM_PINNED_VERSION} pin");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("sitecustomize.py"), super::SITECUSTOMIZE_PY).unwrap();
+        // An opset-13 Identity model, x -> y, float[1].
+        let probe = r#"
+import base64, numpy as np, onnxruntime as ort
+model = base64.b64decode("CAg6NwoQCgF4EgF5IghJZGVudGl0eRIBZ1oPCgF4EgoKCAgBEgQKAggBYg8KAXkSCgoICAESBAoCCAFCBAoAEA0=")
+seen = []
+s = ort.InferenceSession(model, providers=["CPUExecutionProvider"])
+inner = s._sess
+class Wrap:
+    def __getattr__(self, name):
+        return getattr(inner, name)
+    def run(self, names, feed, options):
+        try:
+            seen.append(options and options.get_run_config_entry("memory.enable_memory_arena_shrinkage"))
+        except RuntimeError:  # a RunOptions without the key
+            seen.append("")
+        return inner.run(names, feed, options)
+s._sess = Wrap()
+x = {"x": np.array([2.0], dtype=np.float32)}
+print(ort.InferenceSession.run.__name__, s.run(None, x)[0][0], s.run(None, x, ort.RunOptions())[0][0], seen)
+"#;
+        let run = |flag: &str| {
+            crate::proc::command(&python)
+                .args(["-c", probe])
+                .env("PYTHONPATH", dir.path())
+                .env("HEADROOM_ORT_ARENA_SHRINK", flag)
+                .output()
+                .expect("run probe")
+        };
+        let on = run("1");
+        assert!(
+            on.status.success(),
+            "{}",
+            String::from_utf8_lossy(&on.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&on.stdout).trim(),
+            "_hd_oas_run 2.0 2.0 ['cpu:0', '']"
+        );
+        let off = run("0");
+        assert!(
+            off.status.success(),
+            "{}",
+            String::from_utf8_lossy(&off.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&off.stdout).trim(),
+            "run 2.0 2.0 [None, '']"
+        );
     }
 
     #[test]
