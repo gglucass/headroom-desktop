@@ -4707,6 +4707,16 @@ pub(crate) fn classify_upgrade_error(err: &anyhow::Error) -> Option<String> {
         return Some(endpoint_protection_hint_install());
     }
     let chain = chain_raw.to_ascii_lowercase();
+    // Python's tempfile hides the ENOSPC behind this line, so neither the disk
+    // hint nor any other matched: the 0.45.0 upgrade on a full Mac said nothing
+    // (RUST-Z1). Bootstrap reads the same line (`NoUsableTempDir`).
+    if chain.contains("no usable temporary directory") {
+        return Some(
+            "Headroom can't create temporary files, usually because the disk is full. \
+             Free up space and retry."
+                .into(),
+        );
+    }
     // "network" as a word (or `NetworkError`), not as the head of a name:
     // stderr still names the file pip failed on, often under `networkx/`.
     let mentions_network = chain.match_indices("network").any(|(at, word)| {
@@ -19723,6 +19733,14 @@ Some unrelated content.
             hint.contains("disk space"),
             "expected disk hint, got: {hint}"
         );
+
+        // RUST-Z1 verbatim: tempfile's wording, no ENOSPC anywhere.
+        let no_tempdir = pip_failure(
+            "FileNotFoundError: [Errno 2] No usable temporary directory found in \
+             ['/var/folders/kl/x/T/', '/tmp', '/var/tmp', '/usr/tmp']",
+        );
+        let hint = classify_upgrade_error(&no_tempdir).expect("must classify");
+        assert!(hint.contains("disk is full"), "got: {hint}");
 
         let file_lock = pip_failure(
             "ERROR: Could not install packages due to an OSError: [WinError 32] \
