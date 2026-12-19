@@ -3375,6 +3375,21 @@ fn classify_kompress_prefetch_failure(tail: &str) -> &'static str {
         || t.contains("importerror: dll load failed")
     {
         "missing native dep"
+    // The HF cache sits where Windows cannot reach: path not found (3, RUST-75
+    // `'E:\\'`), no such device (433, an unplugged or unmapped drive), device
+    // not ready (21). The user's HF_HOME; no retry or repair helps.
+    } else if t.contains("winerror 3]") || t.contains("winerror 21]") || t.contains("winerror 433]")
+    {
+        "cache unreachable"
+    // The snapshot has no tokenizer.json, so transformers falls back to a slow
+    // tokenizer ModernBERT does not have. The error's last line blames
+    // sentencepiece/tiktoken, which are not the cause. Wheel 0.45.0's
+    // local-first load raises this instead of downloading, so a partial cache
+    // fails every run (reproduced 2026-12-19).
+    } else if t.contains("couldn't instantiate the backend tokenizer")
+        || t.contains("sentencepiece or tiktoken installed")
+    {
+        "tokenizer missing"
     } else {
         "other"
     }
@@ -20012,6 +20027,30 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
                 "PermissionError: [Errno 1] Operation not permitted"
             ),
             "permission denied"
+        );
+        // RUST-75 on 0.9.72 and 0.9.62, verbatim: HF cache on a missing drive.
+        for tail in [
+            "OSError: [WinError 433] Un p\u{e9}riph\u{e9}rique qui n\u{2019}existe pas a \u{e9}t\u{e9} \
+             sp\u{e9}cifi\u{e9}: 'D:\\\\projet-todo\\\\models\\\\huggingface\\\\hub'",
+            "FileNotFoundError: [WinError 3] \u{c9c0}\u{c815}\u{b41c} \u{acbd}\u{b85c}: 'E:\\\\'",
+        ] {
+            assert_eq!(
+                classify_kompress_prefetch_failure(tail),
+                "cache unreachable"
+            );
+        }
+        assert_ne!(
+            classify_kompress_prefetch_failure("OSError: [WinError 32] in use"),
+            "cache unreachable"
+        );
+        // RUST-75: the last line of transformers' multi-line ValueError.
+        assert_eq!(
+            classify_kompress_prefetch_failure(
+                "ValueError: Couldn't instantiate the backend tokenizer from one of: \n\
+                 You need to have sentencepiece or tiktoken installed to convert a slow \
+                 tokenizer to a fast one."
+            ),
+            "tokenizer missing"
         );
         assert_eq!(
             classify_kompress_prefetch_failure("ValueError: something unexpected"),
