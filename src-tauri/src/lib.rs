@@ -8206,7 +8206,48 @@ fn fatal_app_state_error(err: anyhow::Error) -> ! {
         ),
         windows_sys::Win32::UI::WindowsAndMessaging::MB_OK,
     );
+    // RUST-Z3: a Mac denied ~/Library/Application Support/Headroom for 3h
+    // vanished on each of 43 launches. osascript needs no app or window yet.
+    #[cfg(target_os = "macos")]
+    let _ = crate::proc::command("/usr/bin/osascript")
+        .args(
+            MACOS_CANNOT_START_ALERT
+                .iter()
+                .flat_map(|line| ["-e", line]),
+        )
+        .arg(format!(
+            "Headroom could not open its data folder:\n\n{err:#}\n\n\
+             Check that your Mac account can read and write this folder, then start Headroom again."
+        ))
+        .status();
     panic!("failed to create app state: {err:?}");
+}
+
+/// The text arrives as argv, so a path never needs AppleScript escaping.
+#[cfg(target_os = "macos")]
+const MACOS_CANNOT_START_ALERT: [&str; 3] = [
+    "on run argv",
+    "display alert \"Headroom cannot start\" message (item 1 of argv) as critical",
+    "end run",
+];
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_cannot_start_alert_compiles() {
+    // A syntax error would fail silently at the one moment it matters.
+    let out = std::env::temp_dir().join(format!("hr-alert-{}.scpt", std::process::id()));
+    let status = crate::proc::command("/usr/bin/osacompile")
+        .arg("-o")
+        .arg(&out)
+        .args(
+            MACOS_CANNOT_START_ALERT
+                .iter()
+                .flat_map(|line| ["-e", line]),
+        )
+        .status()
+        .unwrap();
+    let _ = std::fs::remove_file(&out);
+    assert!(status.success());
 }
 
 /// On its own thread: a modal dialog pumps its thread's messages, and on the
