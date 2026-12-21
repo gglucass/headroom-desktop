@@ -3639,6 +3639,21 @@ impl ToolManager {
         if !self.addon_installed(tool_id) {
             return None;
         }
+        // A signed Windows runtime swap replaces MarkItDown without running
+        // its installer. The opt-in receipt survives with the old version.
+        // Check the actual Windows package so a deferred swap still reports
+        // the previous version and a bundled but unselected addon stays off.
+        if tool_id == "markitdown"
+            && self
+                .runtime
+                .venv_dir
+                .join("Lib/site-packages")
+                .join(format!("markitdown-{MARKITDOWN_PINNED_VERSION}.dist-info"))
+                .join("METADATA")
+                .is_file()
+        {
+            return Some(MARKITDOWN_PINNED_VERSION.to_string());
+        }
         self.read_tool_receipt(tool_id)?
             .get("version")?
             .as_str()
@@ -25962,6 +25977,26 @@ Always run the linter first.
             .into_iter()
             .find(|tool| tool.id == id)
             .expect("tool in manifest")
+    }
+
+    #[test]
+    fn bundled_markitdown_upgrade_supersedes_the_old_opt_in_receipt() {
+        let (root, runtime, manager) = seed_test_runtime("markitdown-bundle");
+        write_executable(&manager.markitdown_entrypoint(), "");
+        let receipt = runtime.tools_dir.join("markitdown.json");
+        fs::write(&receipt, br#"{"version":"0.1.9","enabled":true}"#).unwrap();
+        assert!(listed_tool(&manager, "markitdown").update_available);
+        let package = runtime.venv_dir.join(format!(
+            "Lib/site-packages/markitdown-{MARKITDOWN_PINNED_VERSION}.dist-info"
+        ));
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("METADATA"), "Name: markitdown").unwrap();
+        let updated = listed_tool(&manager, "markitdown");
+        assert_eq!(updated.version, MARKITDOWN_PINNED_VERSION);
+        assert!(!updated.update_available);
+        fs::remove_file(receipt).unwrap();
+        assert_eq!(manager.installed_addon_version("markitdown"), None);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
