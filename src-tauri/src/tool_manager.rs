@@ -3278,8 +3278,8 @@ except ImportError as exc:
     sys.exit(1)
 "#;
 
-fn summarize_kompress_prefetch_failure(log_path: &Path) -> String {
-    let contents = std::fs::read_to_string(log_path).unwrap_or_default();
+fn summarize_kompress_prefetch_failure(log_path: &Path, from: u64) -> String {
+    let contents = crate::log_text_since(log_path, from).unwrap_or_default();
     let lines: Vec<&str> = contents.lines().collect();
     let start = lines.len().saturating_sub(40);
     let tail = lines[start..].join("\n");
@@ -5485,6 +5485,9 @@ impl ToolManager {
     ) -> Result<KompressPrefetchOutcome> {
         rotate_log_if_large(log_path);
         let log_file = open_log_for_append(log_path)?;
+        // This log spans attempts and launches. A previous connection error
+        // in the last 40 lines masks a new tokenizer or drive failure.
+        let from = log_file.metadata().map_or(0, |meta| meta.len());
 
         let mut child = crate::proc::command(python)
             .arg("-c")
@@ -5534,7 +5537,7 @@ impl ToolManager {
             Ok(KompressPrefetchOutcome::Downloaded)
         } else {
             Ok(KompressPrefetchOutcome::Failed {
-                cause: summarize_kompress_prefetch_failure(log_path),
+                cause: summarize_kompress_prefetch_failure(log_path, from),
             })
         }
     }
@@ -20139,6 +20142,29 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
     }
 
     #[test]
+    #[cfg(unix)] // fake prefetch subprocess
+    fn kompress_prefetch_classifies_only_the_current_attempt() {
+        let (root, runtime, manager) = seed_test_runtime("kompress-retry-log");
+        let log = root.join("kompress-prefetch.log");
+        fs::write(&log, "ONNX load failed: ConnectionError\n").unwrap();
+        let python = runtime.managed_python();
+        write_executable(
+            &python,
+            "#!/bin/sh\necho 'You need sentencepiece or tiktoken installed' >&2\nexit 1\n",
+        );
+        let super::KompressPrefetchOutcome::Failed { cause } =
+            manager.run_kompress_prefetch_once(&python, &log).unwrap()
+        else {
+            panic!("expected failed prefetch");
+        };
+        assert_eq!(
+            cause,
+            "[tokenizer missing] You need sentencepiece or tiktoken installed"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn summarize_kompress_prefetch_failure_uses_last_meaningful_line() {
         let dir = std::env::temp_dir().join(format!(
             "kompress-prefetch-test-{}",
@@ -20155,7 +20181,7 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
         )
         .unwrap();
 
-        let cause = summarize_kompress_prefetch_failure(&log);
+        let cause = summarize_kompress_prefetch_failure(&log, 0);
         assert_eq!(cause, "[network] ConnectionError: Max retries exceeded");
 
         fs::remove_dir_all(&dir).ok();
@@ -20163,7 +20189,7 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
 
     #[test]
     fn summarize_kompress_prefetch_failure_handles_missing_log() {
-        let cause = summarize_kompress_prefetch_failure(&PathBuf::from("/no/such/prefetch.log"));
+        let cause = summarize_kompress_prefetch_failure(&PathBuf::from("/no/such/prefetch.log"), 0);
         assert_eq!(cause, "[no output] (no output in kompress-prefetch.log)");
     }
 
@@ -20605,7 +20631,7 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
         )
         .unwrap();
 
-        let cause = summarize_kompress_prefetch_failure(&log);
+        let cause = summarize_kompress_prefetch_failure(&log, 0);
         // Category still comes from the last line, so the fingerprint is stable.
         assert!(
             cause.starts_with("[missing native dep] OSError: [WinError 126]"),
@@ -20632,7 +20658,7 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
              import torch failed: OSError: [WinError 1114] y. Error loading \"C:\\venv\\torch\\lib\\c10.dll\"\n",
         )
         .unwrap();
-        let cause = summarize_kompress_prefetch_failure(&log);
+        let cause = summarize_kompress_prefetch_failure(&log, 0);
         assert!(
             cause.starts_with("[missing native dep] import torch failed: OSError: [WinError 1114]"),
             "{cause}"
@@ -20650,7 +20676,7 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
         )
         .unwrap();
         assert_eq!(
-            summarize_kompress_prefetch_failure(&log),
+            summarize_kompress_prefetch_failure(&log, 0),
             "[other] import onnxruntime failed: ModuleNotFoundError: No module named 'onnxruntime'"
         );
     }
