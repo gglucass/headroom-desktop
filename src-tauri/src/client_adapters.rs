@@ -6314,9 +6314,11 @@ fn pin_toml_mcp_command(path: &Path, entrypoint: &Path) -> Result<Option<String>
             continue;
         }
         let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_headroom_table = trimmed == "[mcp_servers.headroom]";
-            in_env_table = trimmed == "[mcp_servers.headroom.env]";
+        // A trailing comment still starts a new table. Staying in our env
+        // here would delete another server's OPENBLAS_NUM_THREADS setting.
+        if trimmed.starts_with('[') {
+            in_headroom_table = toml_header_names(trimmed, "mcp_servers.headroom");
+            in_env_table = toml_header_names(trimmed, "mcp_servers.headroom.env");
             out.push(line.to_string());
             if in_env_table {
                 out.extend(MCP_PINNED_ENV.map(|(key, value)| format!("{key} = \"{value}\"")));
@@ -23496,6 +23498,29 @@ sys.exit(3)
         // An empty value is ignored (treated as unset).
         std::env::set_var("CODEX_HOME", "");
         assert_eq!(codex_home(), home.path().join(".codex"));
+    }
+
+    #[test]
+    fn mcp_env_pins_stop_at_a_commented_table_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        fs::write(
+            &config,
+            "[mcp_servers.headroom]\ncommand = 'headroom'\n\
+             [mcp_servers.headroom.env]\nOPENBLAS_NUM_THREADS = '8'\n\
+             [mcp_servers.analysis.env] # user's server\nOPENBLAS_NUM_THREADS = '4'\n",
+        )
+        .unwrap();
+        super::pin_toml_mcp_command(&config, Path::new("/bin/headroom")).unwrap();
+        let after = fs::read_to_string(&config).unwrap();
+        let parsed: toml::Value = toml::from_str(&after).unwrap();
+        for (name, threads) in [("headroom", "1"), ("analysis", "4")] {
+            assert_eq!(
+                parsed["mcp_servers"][name]["env"]["OPENBLAS_NUM_THREADS"].as_str(),
+                Some(threads),
+                "{after}"
+            );
+        }
     }
 
     #[test]
