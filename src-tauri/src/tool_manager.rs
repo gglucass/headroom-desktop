@@ -8485,6 +8485,7 @@ impl ToolManager {
                     | Some(MCP_METHOD_CLAUDE_CONNECTOR_OFF)
             )
         {
+            crate::client_adapters::refresh_toml_mcp_env(&self.headroom_entrypoint());
             if crate::client_adapters::claude_code_connector_wanted() {
                 // Heals entries registered before the install path set it.
                 pin_claude_mcp_env();

@@ -6271,9 +6271,8 @@ pub(crate) const MCP_PINNED_ENV: [(&str, &str); 3] = [
 /// `~/.codex/config.toml` to the absolute `entrypoint`. The upstream Python
 /// registrar writes a bare `command = "headroom"` that relies on PATH; when
 /// the managed runtime relocates, `~/.local/bin/headroom` dangles and Codex
-/// fails to start the MCP server with `No such file or directory`. Desktop
-/// re-runs `mcp install` on every launch, so pinning the absolute path here
-/// self-heals the config. No-op when the config or table is absent. Targets
+/// fails to start the MCP server with `No such file or directory`. Pin the
+/// absolute path after registration. No-op when the config or table is absent. Targets
 /// the table by header rather than the Headroom marker block, which the
 /// upstream registrar can mis-place around unrelated user tables.
 pub fn pin_codex_mcp_command(entrypoint: &Path) -> Result<Option<String>> {
@@ -6284,11 +6283,52 @@ pub fn pin_codex_mcp_command(entrypoint: &Path) -> Result<Option<String>> {
 /// [`pin_grok_mcp_command`]: both CLIs read the same `[mcp_servers.headroom]`
 /// table shape. Also pins [`MCP_PINNED_ENV`] in its `[mcp_servers.headroom.env]`.
 fn pin_toml_mcp_command(path: &Path, entrypoint: &Path) -> Result<Option<String>> {
+    pin_toml_mcp(path, entrypoint, false)
+}
+
+/// Desktop updates on the same wheel skip registration. Refresh only the
+/// environment of servers already pointing at our managed entrypoint.
+pub(crate) fn refresh_toml_mcp_env(entrypoint: &Path) {
+    for path in [codex_config_toml_path(), grok_config_toml_path()] {
+        if let Err(err) = pin_toml_mcp(&path, entrypoint, true) {
+            log::info!("could not refresh the MCP env in {}: {err}", path.display());
+        }
+    }
+}
+
+fn pin_toml_mcp(path: &Path, entrypoint: &Path, env_only: bool) -> Result<Option<String>> {
     if !path.exists() {
         return Ok(None);
     }
     let content =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let expected = if env_only {
+        let mut config: toml::Value = toml::from_str(&content).context(UNPARSEABLE_SETTINGS)?;
+        let Some(server) = config
+            .get_mut("mcp_servers")
+            .and_then(|m| m.get_mut("headroom"))
+        else {
+            return Ok(None);
+        };
+        if server.get("command").and_then(toml::Value::as_str)
+            != Some(entrypoint.to_string_lossy().as_ref())
+        {
+            return Ok(None);
+        }
+        let Some(env) = server.get_mut("env").and_then(toml::Value::as_table_mut) else {
+            return Ok(None);
+        };
+        if MCP_PINNED_ENV
+            .iter()
+            .all(|&(key, value)| env.get(key).and_then(toml::Value::as_str) == Some(value))
+        {
+            return Ok(None);
+        }
+        env.extend(MCP_PINNED_ENV.map(|(key, value)| (key.to_owned(), toml::Value::from(value))));
+        Some(config)
+    } else {
+        None
+    };
 
     let target_line = format!(
         "command = {}",
@@ -6332,7 +6372,7 @@ fn pin_toml_mcp_command(path: &Path, entrypoint: &Path) -> Result<Option<String>
         {
             continue;
         }
-        if in_headroom_table {
+        if in_headroom_table && !env_only {
             match trimmed
                 .split_once('=')
                 .map(|(key, value)| (key.trim(), value))
@@ -6353,7 +6393,7 @@ fn pin_toml_mcp_command(path: &Path, entrypoint: &Path) -> Result<Option<String>
         out.push(line.to_string());
     }
 
-    if !replaced {
+    if !replaced && !env_only {
         return Ok(None);
     }
     let mut rebuilt = out.join("\n");
@@ -6365,13 +6405,19 @@ fn pin_toml_mcp_command(path: &Path, entrypoint: &Path) -> Result<Option<String>
     }
     // Never publish a config Codex can't parse — bail and leave the user's
     // file untouched instead.
-    toml::from_str::<toml::Value>(&rebuilt).with_context(|| {
+    let parsed = toml::from_str::<toml::Value>(&rebuilt).with_context(|| {
         format!(
             "rebuilt {} is not valid TOML; refusing to overwrite",
             path.display()
         )
     })?;
+    if expected.is_some_and(|config| config != parsed) {
+        anyhow::bail!("MCP environment refresh would change other settings");
+    }
     let _ = backup_if_exists(path)?;
+    if std::fs::read_to_string(path)? != content {
+        anyhow::bail!("MCP config changed during rewrite");
+    }
     atomic_write(path, rebuilt.as_bytes())?;
     Ok(Some(path.display().to_string()))
 }
@@ -23498,6 +23544,47 @@ sys.exit(3)
         // An empty value is ignored (treated as unset).
         std::env::set_var("CODEX_HOME", "");
         assert_eq!(codex_home(), home.path().join(".codex"));
+    }
+
+    #[test]
+    #[cfg(unix)] // ensure_mcp_configured also edits dirs::home_dir(), redirected by HOME here
+    #[serial_test::serial]
+    fn configured_mcp_refreshes_both_managed_toml_envs_without_reinstalling() {
+        let home = TestHome::new();
+        let runtime = crate::tool_manager::ManagedRuntime::bootstrap_root(home.path());
+        runtime.ensure_layout().unwrap();
+        fs::write(
+            runtime.tools_dir.join("headroom.json"),
+            r#"{"mcp":{"configured":true,"installMethod":"claude_connector_off"}}"#,
+        )
+        .unwrap();
+        let manager = crate::tool_manager::ToolManager::new(runtime);
+        let paths = [
+            super::codex_config_toml_path(),
+            super::grok_config_toml_path(),
+        ];
+        let entry = format!(
+            "[mcp_servers.headroom]\ncommand = {}\nargs = ['mcp', 'serve'] # keep\n\
+             [mcp_servers.headroom.env]\nHEADROOM_PROXY_URL = 'http://127.0.0.1:6767'\n",
+            super::toml_basic_string(&manager.headroom_entrypoint().to_string_lossy())
+        );
+        for path in &paths {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, &entry).unwrap();
+        }
+        manager.ensure_mcp_configured().unwrap();
+        for path in &paths {
+            let after = fs::read_to_string(path).unwrap();
+            assert!(after.contains(r#"OPENBLAS_NUM_THREADS = "1""#), "{after}");
+            assert!(after.contains("args = ['mcp', 'serve'] # keep"));
+            assert!(after.contains("HEADROOM_PROXY_URL = 'http://127.0.0.1:6767'"));
+        }
+        let other = "[mcp_servers.headroom]\ncommand = 'custom'\n[mcp_servers.headroom.env]\n";
+        fs::write(&paths[0], other).unwrap();
+        let pinned = fs::read(&paths[1]).unwrap();
+        manager.ensure_mcp_configured().unwrap();
+        assert_eq!(fs::read_to_string(&paths[0]).unwrap(), other);
+        assert_eq!(fs::read(&paths[1]).unwrap(), pinned);
     }
 
     #[test]
