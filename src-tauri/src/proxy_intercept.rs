@@ -3326,16 +3326,12 @@ fn note_codex_prompt_outcome(
         Some(_) => "status",
     };
     let [err_type, err_code] = codex_error_class(error_body);
-    let class = if err_type == "-" && err_code == "-" {
-        kind.to_string()
-    } else {
-        format!("{kind}, {err_type}/{err_code}")
-    };
     // Starlette's plain-text 500 is an exception the backend's handler did not
     // catch (RUST-R7). uvicorn logs its traceback to stderr, which only the
     // spawn's capture in the runtime logs dir holds, not `proxy-<port>.log`.
-    let backend_traceback =
-        (status == Some(500) && error_body == b"Internal Server Error").then(|| {
+    let bare_500 = status == Some(500) && error_body == b"Internal Server Error";
+    let backend_traceback = bare_500
+        .then(|| {
             let runtime = crate::tool_manager::ManagedRuntime::bootstrap_root(
                 &crate::storage::app_data_dir(),
             );
@@ -3343,8 +3339,15 @@ fn note_codex_prompt_outcome(
                 .and_then(|log| crate::log_text_since(&log, 0))
                 .as_deref()
                 .and_then(newest_traceback)
-                .unwrap_or_else(|| "no traceback in proxy log".into())
-        });
+        })
+        .flatten();
+    let fingerprint =
+        codex_failure_fingerprint(kind, &err_type, &err_code, backend_traceback.as_deref());
+    let class = match fingerprint.get(4) {
+        Some(exception) => format!("{kind}, {exception}"),
+        None if err_type == "-" && err_code == "-" => kind.to_string(),
+        None => format!("{kind}, {err_type}/{err_code}"),
+    };
     sentry::with_scope(
         |scope| {
             scope.set_tag("codex_failure_kind", kind);
@@ -3352,13 +3355,19 @@ fn note_codex_prompt_outcome(
                 scope.set_tag("upstream_status", status);
             }
             scope.set_tag("upstream_request_path", req_path);
-            if let Some(traceback) = &backend_traceback {
+            if bare_500 {
                 // Under a key already in the project's safeFields: sent as
                 // `backend_traceback`, the server scrubber turned every 0.9.69
                 // event into [Filtered]. `newest_traceback` keeps only file
                 // basenames, functions and the exception class, so nothing
                 // here needs the scrubber.
-                scope.set_extra("stderr_tail_redacted", traceback.as_str().into());
+                scope.set_extra(
+                    "stderr_tail_redacted",
+                    backend_traceback
+                        .as_deref()
+                        .unwrap_or("no traceback in proxy log")
+                        .into(),
+                );
             }
             if !error_body.is_empty() {
                 scope.set_tag("upstream_error_shape", codex_error_shape_tag(error_body));
@@ -3374,7 +3383,7 @@ fn note_codex_prompt_outcome(
                 scope.set_extra("head_error", format!("{err_kind:?}").into());
                 scope.set_extra("head_wait_ms", (waited.as_millis() as u64).into());
             }
-            scope.set_fingerprint(Some(&["codex-prompts-failing", kind, &err_type, &err_code]));
+            scope.set_fingerprint(Some(&fingerprint));
         },
         || {
             sentry::capture_message(
@@ -3385,6 +3394,21 @@ fn note_codex_prompt_outcome(
             );
         },
     );
+}
+
+/// Sentry key for a failing-Codex streak. A bare 500's uncaught exception
+/// class joins it, so each wheel bug files apart: RUST-R7 held them all, and
+/// fixing one could never resolve it. Every other streak keeps its old key.
+fn codex_failure_fingerprint<'a>(
+    kind: &'a str,
+    err_type: &'a str,
+    err_code: &'a str,
+    traceback: Option<&'a str>,
+) -> Vec<&'a str> {
+    let mut key = vec!["codex-prompts-failing", kind, err_type, err_code];
+    // `newest_traceback` ends its block with the exception class.
+    key.extend(traceback.and_then(|t| t.lines().last()));
+    key
 }
 
 /// Extract filenames, frame locations and the exception class. Python can
@@ -5934,20 +5958,21 @@ mod tests {
 
     use super::{
         accept_connections, bearer_value_changed, bind_intercept, classify_held_port,
-        codex_error_class, codex_error_shape_tag, codex_error_summary, codex_failure_kind,
-        codex_inband_message, codex_prompt_failed, codex_snapshot_from_usage_payload,
-        codex_window_label, decode_codex_plan_tier, extract_bearer, extract_header_value,
-        find_header_end, grok_upstream_header, held_by_our_other_window, intercept_request_counts,
-        is_ccr_retrieve_path, is_claude_session_id, is_client_probe_path, is_codex_request_head,
-        is_codex_sse_response, is_compression_refused_error, is_counted_request,
-        is_failed_request_status, is_geo_blocked_anthropic_error, is_geo_blocked_codex_error,
-        is_geo_blocked_opencode_error, is_grok_inference_path, is_grok_request,
-        is_hop_by_hop_request_header, is_hop_by_hop_response_header, is_local_proxy_path,
-        is_missing_auth_error, is_openai_path, is_outdated_opencode_error, is_prompt_request_head,
-        is_quota_exhausted_error, is_reportable_upstream_error, is_vscode_claude_ua,
-        newest_traceback, ollama_codex_direct_base, os_error_key, parse_codex_rate_limit_headers,
-        parse_request_head, parse_response_status, plugin_direct_url, probe_port,
-        read_http_headers, request_has_header, request_is_loopback_safe, request_uses_chatgpt_auth,
+        codex_error_class, codex_error_shape_tag, codex_error_summary, codex_failure_fingerprint,
+        codex_failure_kind, codex_inband_message, codex_prompt_failed,
+        codex_snapshot_from_usage_payload, codex_window_label, decode_codex_plan_tier,
+        extract_bearer, extract_header_value, find_header_end, grok_upstream_header,
+        held_by_our_other_window, intercept_request_counts, is_ccr_retrieve_path,
+        is_claude_session_id, is_client_probe_path, is_codex_request_head, is_codex_sse_response,
+        is_compression_refused_error, is_counted_request, is_failed_request_status,
+        is_geo_blocked_anthropic_error, is_geo_blocked_codex_error, is_geo_blocked_opencode_error,
+        is_grok_inference_path, is_grok_request, is_hop_by_hop_request_header,
+        is_hop_by_hop_response_header, is_local_proxy_path, is_missing_auth_error, is_openai_path,
+        is_outdated_opencode_error, is_prompt_request_head, is_quota_exhausted_error,
+        is_reportable_upstream_error, is_vscode_claude_ua, newest_traceback,
+        ollama_codex_direct_base, os_error_key, parse_codex_rate_limit_headers, parse_request_head,
+        parse_response_status, plugin_direct_url, probe_port, read_http_headers,
+        request_has_header, request_is_loopback_safe, request_uses_chatgpt_auth,
         response_content_type, sanitize_stale_tool_references, should_report_throttled,
         should_report_upstream_error, stamp_client_header, stamp_codex_client_header,
         stamp_headroom_bypass_header, stamp_request_header, strip_request_header,
@@ -8583,6 +8608,32 @@ mod tests {
             | OSError: boom\n    +------\nINFO:     127.0.0.1:5000 - \"POST /v1/responses HTTP/1.1\" 500\n";
         assert!(!newest_traceback(group).unwrap().contains("INFO"));
         assert_eq!(newest_traceback("2026-11-30 - INFO - fine\n"), None);
+    }
+
+    #[test]
+    fn codex_failure_fingerprint_files_each_uncaught_exception_apart() {
+        // RUST-R7 on 0.9.72: a soft-limit passthrough whose send raised ReadError.
+        let log = "ERROR:    Exception in ASGI application\n\
+            Traceback (most recent call last):\n  \
+            File \"/venv/headroom/proxy/handlers/openai.py\", line 12584, in handle_passthrough\n    \
+            response = await passthrough_client.send(_upstream_request, stream=True)\n\
+            httpx.ReadError\n";
+        let traceback = newest_traceback(log);
+        assert_eq!(
+            codex_failure_fingerprint("status", "-", "-", traceback.as_deref()),
+            [
+                "codex-prompts-failing",
+                "status",
+                "-",
+                "-",
+                "httpx.ReadError"
+            ]
+        );
+        // No traceback found, and every non-500 streak: the key they always had.
+        assert_eq!(
+            codex_failure_fingerprint("stream_error", "api_error", "x", None),
+            ["codex-prompts-failing", "stream_error", "api_error", "x"]
+        );
     }
 
     #[test]
