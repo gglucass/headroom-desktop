@@ -6297,6 +6297,9 @@ pub(crate) fn refresh_toml_mcp_env(entrypoint: &Path) {
 }
 
 fn pin_toml_mcp(path: &Path, entrypoint: &Path, env_only: bool) -> Result<Option<String>> {
+    // A concurrent connector toggle can otherwise publish its pre-pin copy
+    // after us, or lose its routing change to our read-modify-write.
+    let _setup = setup_write_lock();
     if !path.exists() {
         return Ok(None);
     }
@@ -24267,6 +24270,16 @@ sys.exit(3)
     fn protecting_mcp_tables_waits_for_an_apply_in_flight() {
         let _home = TestHome::new();
         assert_waits_for_setup_writes(super::protect_foreign_mcp_tables);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn pinning_mcp_env_waits_for_an_apply_in_flight() {
+        let _home = TestHome::new();
+        assert_waits_for_setup_writes(|| super::refresh_toml_mcp_env(Path::new("headroom")));
+        assert_waits_for_setup_writes(|| {
+            pin_codex_mcp_command(Path::new("headroom")).unwrap();
+        });
     }
 
     /// Regression: the Learn backend took the first `codex` that merely
