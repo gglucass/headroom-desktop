@@ -9297,11 +9297,18 @@ impl ToolManager {
         if !self.markitdown_installed() {
             bail!("markitdown is not installed");
         }
-        self.write_tool_receipt(
-            "markitdown",
-            json!({ "version": MARKITDOWN_PINNED_VERSION, "enabled": enabled }),
-        )?;
-        Ok(())
+        // Toggling does not install a new version. Stamping the current pin
+        // here hides a pending update as soon as the user enables the addon.
+        let path = self.runtime.tools_dir.join("markitdown.json");
+        let bytes = crate::state::read_state_file(&path).context("reading MarkItDown receipt")?;
+        let mut receipt: serde_json::Map<String, Value> =
+            serde_json::from_slice(&bytes).or_else(|err| {
+                log::info!("invalid MarkItDown receipt, leaving it untouched: {err}");
+                crate::client_adapters::backup_if_exists(&path)?;
+                Err(anyhow!(err).context("parsing MarkItDown receipt"))
+            })?;
+        receipt.insert("enabled".into(), json!(enabled));
+        self.write_tool_receipt("markitdown", Value::Object(receipt))
     }
 
     pub fn uninstall_markitdown(&self) -> Result<()> {
@@ -25955,6 +25962,30 @@ Always run the linter first.
             .into_iter()
             .find(|tool| tool.id == id)
             .expect("tool in manifest")
+    }
+
+    #[test]
+    fn enabling_markitdown_keeps_the_installed_version_and_pending_update() {
+        let (root, runtime, manager) = seed_test_runtime("markitdown-toggle");
+        write_executable(&manager.markitdown_entrypoint(), "");
+        let receipt = runtime.tools_dir.join("markitdown.json");
+        fs::write(
+            &receipt,
+            br#"{"version":"0.1.9","enabled":false,"extra":42}"#,
+        )
+        .unwrap();
+        manager.set_markitdown_enabled(true).unwrap();
+        let tool = listed_tool(&manager, "markitdown");
+        assert_eq!(tool.version, "0.1.9");
+        assert!(tool.enabled && tool.update_available);
+        assert_eq!(
+            manager.read_tool_receipt("markitdown").unwrap()["extra"],
+            42
+        );
+        fs::write(&receipt, b"{").unwrap();
+        assert!(manager.set_markitdown_enabled(false).is_err());
+        assert_eq!(fs::read(&receipt).unwrap(), b"{");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
