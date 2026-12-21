@@ -6685,9 +6685,36 @@ impl ToolManager {
         // any existing symlink), so ensurepip below died with ENOENT on every
         // attempt (RUST-YX). Dropping the dead links lets it write fresh ones.
         let bin = self.runtime.venv_dir.join(bin_subdir());
+        // CPython refuses a linked venv or scripts directory. Do not follow
+        // one and delete files outside the venv before it gets that far.
+        if self.runtime.venv_dir.is_symlink() || bin.is_symlink() {
+            bail!(
+                "cannot create a virtualenv through a directory symlink at {}",
+                bin.display()
+            );
+        }
         for entry in std::fs::read_dir(&bin).into_iter().flatten().flatten() {
             let path = entry.path();
-            if entry.file_name().to_string_lossy().starts_with("python") && !path.exists() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let interpreter = if cfg!(windows) {
+                matches!(name.as_ref(), "python.exe" | "pythonw.exe")
+            } else {
+                matches!(name.as_ref(), "python" | "python3")
+                    || name
+                        .strip_prefix("python3.")
+                        .is_some_and(|s| s.parse::<u16>().is_ok())
+            };
+            if !interpreter || !path.is_symlink() {
+                continue;
+            }
+            let broken = match path.try_exists() {
+                Ok(exists) => !exists,
+                #[cfg(unix)]
+                Err(err) if err.raw_os_error() == Some(libc::ELOOP) => true,
+                Err(_) => false, // e.g. a temporarily inaccessible target
+            };
+            if broken {
                 log::info!(
                     "[tool_manager] dropping dead venv interpreter link {} -> {:?}",
                     path.display(),
@@ -25512,6 +25539,32 @@ Always run the linter first.
         );
         assert!(!super::lock_entries_named(lock, "pydantic-settings").is_empty());
         assert!(super::lock_entries_named(lock, "pydantic-extra").is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn create_managed_venv_leaves_unrelated_and_external_links_alone() {
+        use std::os::unix::fs::symlink;
+        let (root, runtime, manager) = seed_test_runtime("venv-link-scope");
+        let bin = runtime.venv_dir.join("bin");
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let external = outside.join("python3");
+        symlink("offline", &external).unwrap();
+        symlink(&outside, &bin).unwrap();
+        // No base interpreter: only the cleanup before spawning it can write.
+        assert!(manager.create_managed_venv().is_err());
+        assert!(external.is_symlink());
+        fs::remove_file(&bin).unwrap();
+        fs::create_dir(&bin).unwrap();
+        let tool = bin.join("python-config");
+        symlink("offline", &tool).unwrap();
+        let looping = bin.join("python3");
+        symlink("python3", &looping).unwrap();
+        assert!(manager.create_managed_venv().is_err());
+        assert!(tool.is_symlink());
+        assert!(!looping.is_symlink());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
