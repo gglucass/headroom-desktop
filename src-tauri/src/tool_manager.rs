@@ -2271,17 +2271,17 @@ const SERENA_PYRIGHT_PINNED_VERSION: &str = "1.1.403";
 /// npm downloads the package into the tools dir; slow networks need headroom
 /// over the usual smoke-test budget.
 const CONTEXT7_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
-const CODEBASE_MEMORY_VERSION: &str = "0.12.1";
+const CODEBASE_MEMORY_VERSION: &str = "0.13.0";
 const CODEBASE_MEMORY_SHA256_MACOS_AARCH64: &str =
-    "9bfcbe38414b47969a3e1d1c1999f5357409387c86fa3d24221b5458267660d2";
+    "c4ec889c02b6d002173090ac12edd4e4070186b09375650bdf42336be63093ba";
 const CODEBASE_MEMORY_SHA256_MACOS_X86_64: &str =
-    "ca6e64397a8ae80cec898a8205a6aa16750ac798acc05a0c3ed983837944a581";
+    "b09ecd25a5c48c2488372cb499ede085375eb3fd5832b6eb4560051234eab2ca";
 const CODEBASE_MEMORY_SHA256_LINUX_AARCH64: &str =
-    "ed0f1f548cd79b121c401c2e9f7841c189a001af26d3768368088c24f6a53533";
+    "499af48ba7988bb32c5a416bb7eadf1d199224fa9f0f05133d83bb6da300e558";
 const CODEBASE_MEMORY_SHA256_LINUX_X86_64: &str =
-    "8c3d0341064301e78ecc84cf7348d4e2c6562a0f57448243ea560aaa34de36c1";
+    "1d5faa15a19db9237fc5ccba5820f9c8c097b9e5001e28e99df7af98614c7681";
 const CODEBASE_MEMORY_SHA256_WINDOWS_X86_64: &str =
-    "4e4e0f16b45233af5c757a1fcbe3c3b16e9056375b1fbe2ce020b6de75dedcc0";
+    "8b73424bf60e94f74ab8a87476d69f999c6285400ef9e3e42cf391e7ad5f5f1e";
 /// Serena's CLI cold-imports its full LSP stack; first run on a slow disk can
 /// take tens of seconds.
 const SERENA_SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(60);
