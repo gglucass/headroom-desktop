@@ -85,6 +85,16 @@ python() {
   #   botocore to the closure and is the cp310-abi3 native wheel with the
   #   price-map churn above. The Linux lock's 1.88.6 predates the bug.
   #   Drop with the locks' move to >=1.101.0.
+  # - GHSA-p9cj-vqc4-6qf6 (CVE-2026-145808, transformers 5.12.1, every
+  #   lock: `transformers serve` ignores its force_model pin in /load_model
+  #   and /v1/audio/transcriptions). Those handlers live in
+  #   transformers/cli/serving and run only under the `transformers serve`
+  #   command, which nothing starts; no module outside transformers/cli
+  #   imports them, and headroom uses only AutoModel/AutoTokenizer/
+  #   AutoProcessor/AutoModelForSequenceClassification, with
+  #   trust_remote_code=False. The fix, 5.25.0, adds `kernels` and needs
+  #   huggingface-hub>=2.4 and tokenizers>=0.23.1, which move Kompress's
+  #   model loading and tokenization. Drop with the transformers>=5.25 bump.
   local py pa targets target status=0
   # The submodule: the repo's own packaging/ dir imports as an empty namespace package.
   if python3 -c 'import packaging.requirements' 2>/dev/null; then py=(python3); else py=(uvx --with packaging python); fi
@@ -104,7 +114,8 @@ python() {
       --ignore-vuln PYSEC-2026-4403 \
       --ignore-vuln PYSEC-2026-4405 \
       --ignore-vuln PYSEC-2026-4406 \
-      --ignore-vuln GHSA-237m-2qxv-ww7c || status=1
+      --ignore-vuln GHSA-237m-2qxv-ww7c \
+      --ignore-vuln GHSA-p9cj-vqc4-6qf6 || status=1
   done
   rm -rf "$targets"
   return "$status"
