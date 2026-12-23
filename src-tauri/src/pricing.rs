@@ -1715,10 +1715,18 @@ pub(crate) fn request_auth_code_with_base_url(
         return Err(msg);
     }
 
-    let body: RequestCodeResponse = response.json().map_err(|err| {
-        let msg = format!("Could not parse sign-in response: {err}");
-        sentry::capture_message(&msg, sentry::Level::Error);
-        msg
+    // A cut body is a transport failure even though reqwest calls it a
+    // decode error. Don't resend the code or report a schema failure.
+    let raw = response.bytes().map_err(|err| {
+        log_body_read_failure("sign-in response", &err);
+        "Could not finish reading the sign-in response. Check your connection and try again."
+            .to_string()
+    })?;
+    let body: RequestCodeResponse = serde_json::from_slice(&raw).map_err(|_| {
+        // A serde error can quote account data. Keep the report generic.
+        let msg = "Could not parse sign-in response: error decoding response body";
+        sentry::capture_message(msg, sentry::Level::Error);
+        msg.to_string()
     })?;
 
     Ok(HeadroomAuthCodeRequest {
@@ -9024,26 +9032,107 @@ mod tests {
         assert!(status.tier_mismatch.is_some_and(|m| m.clamped));
     }
 
-    /// RUST-Z6: a body cut after the headers fails `.text()` as a decode
-    /// error that the transient-transport check misses, so gating the Sentry
-    /// capture on that check filed network drops at Error. The body-read sites
-    /// now only log; this pins the premise they rely on.
-    #[test]
-    fn a_body_cut_mid_stream_is_a_decode_error_the_transient_check_misses() {
-        use std::io::{Read, Write};
+    fn spawn_cut_response_server() -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf);
+            let (stream, _) = listener.accept().unwrap();
+            // Drain the entire POST so closing the socket doesn't reset it
+            // before the client receives the response headers.
+            let mut stream = BufReader::new(stream);
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(stream.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = value.trim().parse().unwrap();
+                }
+            }
+            stream.read_exact(&mut vec![0; len]).unwrap();
             stream
+                .get_mut()
                 .write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
                       Content-Length: 100\r\n\r\n{\"account\"",
                 )
                 .unwrap();
         });
+        (port, server)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn cut_auth_responses_do_not_report_schema_errors() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<sentry::Level>>);
+        impl sentry::Transport for Recorder {
+            fn send_envelope(&self, envelope: sentry::Envelope) {
+                if let Some(event) = envelope.event() {
+                    self.0.lock().unwrap().push(event.level);
+                }
+            }
+        }
+        let recorder = Arc::new(Recorder::default());
+        let client = sentry::Client::from(sentry::ClientOptions {
+            dsn: Some("https://public@sentry.invalid/1".parse().unwrap()),
+            transport: Some(Arc::new(recorder.clone())),
+            ..Default::default()
+        });
+        let hub = Arc::new(sentry::Hub::new(
+            Some(Arc::new(client)),
+            Arc::new(Default::default()),
+        ));
+        let _env = AuthedTestEnv::new("session-xyz");
+        let (state, dir) = temp_app_state();
+        sentry::Hub::run(hub, || {
+            let (port, server) = spawn_cut_response_server();
+            let err = super::activate_account_with_base_url(
+                &state,
+                0,
+                &format!("http://127.0.0.1:{port}"),
+            )
+            .unwrap_err();
+            server.join().unwrap();
+            assert!(err.contains("Could not read"), "{err}");
+            assert!(recorder.0.lock().unwrap().is_empty());
+
+            let request_code = |port| {
+                super::request_auth_code_with_base_url(
+                    &state,
+                    "user@example.com",
+                    &format!("http://127.0.0.1:{port}"),
+                    std::time::Duration::ZERO,
+                )
+                .unwrap_err()
+            };
+            let (port, server) = spawn_cut_response_server();
+            let err = request_code(port);
+            server.join().unwrap();
+            assert!(recorder.0.lock().unwrap().is_empty(), "{err}");
+            assert!(err.contains("connection"), "{err}");
+
+            // The same status with a complete but incompatible payload must
+            // still report. This also proves the transport is recording.
+            let (port, server) =
+                spawn_canned_response_server(serde_json::json!({}), "HTTP/1.1 200 OK");
+            let err = request_code(port);
+            server.join().unwrap();
+            assert!(err.contains("Could not parse"), "{err}");
+            assert_eq!(*recorder.0.lock().unwrap(), [sentry::Level::Error]);
+        });
+        drop_state(dir);
+    }
+
+    /// RUST-Z6: a body cut after the headers fails as a decode error that
+    /// the transient-transport check misses.
+    #[test]
+    fn a_body_cut_mid_stream_is_a_decode_error_the_transient_check_misses() {
+        let (port, server) = spawn_cut_response_server();
         let response = super::http_client()
             .unwrap()
             .get(format!("http://127.0.0.1:{port}/api/oauth/profile"))
