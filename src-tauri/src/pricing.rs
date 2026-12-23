@@ -183,6 +183,19 @@ fn is_transient_transport_error(err: &reqwest::Error) -> bool {
     err.is_connect() || err.is_timeout() || err.is_request()
 }
 
+/// A `.text()` failure is always the body cut mid-stream (a reset or early
+/// close after the headers): no decompression feature is enabled, so nothing
+/// else can fail there. reqwest wraps it as "error decoding response body",
+/// which `is_transient_transport_error` does not match and whose Display hides
+/// the cause, so it filed network drops at Error (RUST-Z6). Payload problems
+/// are reported by the serde parse that follows, never here.
+fn log_body_read_failure(what: &str, err: &reqwest::Error) {
+    log::info!(
+        "{what}: body cut mid-stream: {}",
+        transport_cause_chain(err)
+    );
+}
+
 /// Describe a round trip that never produced a response.
 ///
 /// reqwest's `Display` is only "error sending request for url (https://...)":
@@ -1935,11 +1948,8 @@ pub(crate) fn activate_account_with_retry_backoff(
     // (Sentry RUST-58). Splitting them makes the serde error name the field
     // and lets us see the raw body when the server didn't send JSON at all.
     let raw = response.text().map_err(|err| {
-        let msg = format!("Could not read Headroom activation response: {err}");
-        if !is_transient_transport_error(&err) {
-            sentry::capture_message(&msg, sentry::Level::Error);
-        }
-        msg
+        log_body_read_failure("activation response", &err);
+        format!("Could not read Headroom activation response: {err}")
     })?;
     let body: RemoteAccountEnvelope = serde_json::from_str(&raw).map_err(|err| {
         let msg = format!("Could not parse Headroom activation response: {err}");
@@ -3570,12 +3580,7 @@ fn fetch_oauth_profile(token: &str) -> Result<ClaudeOauthProfile, ProfileFetchEr
     // user has to report, while a schema change from Anthropic is exactly the
     // thing we want to see.
     let raw = response.text().map_err(|err| {
-        if !is_transient_transport_error(&err) {
-            sentry::capture_message(
-                &format!("Could not read Claude OAuth profile: {err}"),
-                sentry::Level::Error,
-            );
-        }
+        log_body_read_failure("Claude OAuth profile", &err);
         ProfileFetchError {
             message: "Couldn't finish reading your Claude plan from Anthropic. We'll try again \
                       shortly."
@@ -9017,5 +9022,36 @@ mod tests {
         assert!(status.gate_reason.is_none());
         // The banner still shows: the mismatch itself is real and upgradeable.
         assert!(status.tier_mismatch.is_some_and(|m| m.clamped));
+    }
+
+    /// RUST-Z6: a body cut after the headers fails `.text()` as a decode
+    /// error that the transient-transport check misses, so gating the Sentry
+    /// capture on that check filed network drops at Error. The body-read sites
+    /// now only log; this pins the premise they rely on.
+    #[test]
+    fn a_body_cut_mid_stream_is_a_decode_error_the_transient_check_misses() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                      Content-Length: 100\r\n\r\n{\"account\"",
+                )
+                .unwrap();
+        });
+        let response = super::http_client()
+            .unwrap()
+            .get(format!("http://127.0.0.1:{port}/api/oauth/profile"))
+            .send()
+            .expect("headers arrive");
+        server.join().unwrap();
+        let err = response.text().expect_err("the body was cut");
+        assert!(err.is_decode(), "{err:?}");
+        assert!(!super::is_transient_transport_error(&err), "{err:?}");
     }
 }
