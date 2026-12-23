@@ -2353,6 +2353,8 @@ async fn handle(
         return;
     }
 
+    alias_unversioned_messages_path(&mut buf);
+
     // Whether this is a Codex request. Parsed once here and reused for the
     // Codex plan capture, Codex-only bypass, counters, and response handling.
     let parsed_head = find_header_end(&buf).and_then(|end| parse_request_head(&buf[..end + 4]));
@@ -5574,6 +5576,25 @@ fn ollama_codex_direct_base(preserved: Option<&str>) -> String {
         .to_string()
 }
 
+/// Rewrite a request line's `/messages...` path to `/v1/messages...`.
+/// Clients built on @ai-sdk/anthropic (Kilo Code, stock OpenCode) read our
+/// `ANTHROPIC_BASE_URL=http://127.0.0.1:6767` from the shell but expect the
+/// base to end in `/v1`, so they post `/messages` and every request 404'd
+/// (verified against Kilo CLI 7.11.2). Claude Code's own `/v1/messages` is
+/// untouched.
+fn alias_unversioned_messages_path(buf: &mut Vec<u8>) {
+    let Some(space) = buf.iter().position(|&b| b == b' ') else {
+        return;
+    };
+    let path_start = space + 1;
+    let Some(rest) = buf[path_start..].strip_prefix(b"/messages") else {
+        return;
+    };
+    if matches!(rest.first(), Some(b' ' | b'?' | b'/')) {
+        buf.splice(path_start..path_start, b"/v1".iter().copied());
+    }
+}
+
 /// Append `header_line` as the last request header unless a header named
 /// `guard_name` is already present. No-op if the terminator is missing.
 fn stamp_request_header(buf: &mut Vec<u8>, guard_name: &str, header_line: &'static [u8]) {
@@ -5957,9 +5978,9 @@ mod tests {
     }
 
     use super::{
-        accept_connections, bearer_value_changed, bind_intercept, classify_held_port,
-        codex_error_class, codex_error_shape_tag, codex_error_summary, codex_failure_fingerprint,
-        codex_failure_kind, codex_inband_message, codex_prompt_failed,
+        accept_connections, alias_unversioned_messages_path, bearer_value_changed, bind_intercept,
+        classify_held_port, codex_error_class, codex_error_shape_tag, codex_error_summary,
+        codex_failure_fingerprint, codex_failure_kind, codex_inband_message, codex_prompt_failed,
         codex_snapshot_from_usage_payload, codex_window_label, decode_codex_plan_tier,
         extract_bearer, extract_header_value, find_header_end, grok_upstream_header,
         held_by_our_other_window, intercept_request_counts, is_ccr_retrieve_path,
@@ -8119,6 +8140,29 @@ mod tests {
                 ollama_codex_direct_base(preserved),
                 "http://127.0.0.1:11434/api/codex"
             );
+        }
+    }
+
+    #[test]
+    fn alias_unversioned_messages_path_adds_v1_only_to_messages_paths() {
+        let rewrite = |line: &str| {
+            let mut buf = format!("{line}\r\nHost: 127.0.0.1\r\n\r\n").into_bytes();
+            alias_unversioned_messages_path(&mut buf);
+            String::from_utf8(buf).unwrap()
+        };
+        // The Kilo Code / @ai-sdk/anthropic shapes.
+        assert!(rewrite("POST /messages HTTP/1.1").starts_with("POST /v1/messages HTTP/1.1\r\n"));
+        assert!(rewrite("POST /messages?beta=true HTTP/1.1")
+            .starts_with("POST /v1/messages?beta=true HTTP/1.1\r\n"));
+        assert!(rewrite("POST /messages/count_tokens HTTP/1.1")
+            .starts_with("POST /v1/messages/count_tokens HTTP/1.1\r\n"));
+        // Already versioned, or only sharing the prefix: unchanged.
+        for line in [
+            "POST /v1/messages?beta=true HTTP/1.1",
+            "POST /messagesx HTTP/1.1",
+            "GET /readyz HTTP/1.1",
+        ] {
+            assert!(rewrite(line).starts_with(&format!("{line}\r\n")), "{line}");
         }
     }
 
