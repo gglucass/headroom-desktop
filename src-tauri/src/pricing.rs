@@ -286,7 +286,7 @@ fn transport_kind_slug(err: &reqwest::Error) -> &'static str {
 /// apart from a captive portal. Carried as an extra, never a tag or
 /// fingerprint component, so grouping is unaffected. Bounded because a chain
 /// is attacker-agnostic but not length-bounded.
-pub(crate) fn transport_cause_chain(err: &reqwest::Error) -> String {
+pub(crate) fn transport_cause_chain(err: &(dyn std::error::Error + 'static)) -> String {
     let mut parts = vec![err.to_string()];
     let mut source = std::error::Error::source(err);
     while let Some(cause) = source {
@@ -1151,9 +1151,8 @@ enum RemoteAccountSyncError {
     Other(#[allow(dead_code)] String),
     /// A local content filter dropped the connection (`is_local_filter_drop`).
     FilterBlocked(#[allow(dead_code)] String),
-    /// The request never reached headroom-web: the send failed (TLS
-    /// interception, a timeout, a reset). grace/start uses the same client, so
-    /// a network that never reaches us is the server-silent alarm's case.
+    /// The network failed during send or while reading the response. Neither
+    /// failure tells us whether the Bearer channel is working.
     Transport(#[allow(dead_code)] String),
     /// A proxy or firewall answered instead of headroom-web, carrying the
     /// user-facing text from `intermediary_failure`.
@@ -4538,16 +4537,13 @@ fn fetch_remote_account_with_base_url(
         )));
     }
 
-    response.json::<RemoteAccountEnvelope>().map_err(|err| {
-        // reqwest's text alone is "error decoding response body" for both a
-        // payload this build cannot parse and the client timeout firing
-        // mid-body, which blocking reqwest reports as a decode error (RUST-8Z).
-        let text = format!("decode: {}", transport_cause_chain(&err));
-        if err.is_timeout() || err.is_body() {
-            RemoteAccountSyncError::Transport(text)
-        } else {
-            RemoteAccountSyncError::Other(text)
-        }
+    // reqwest wraps an early EOF as Decode, so is_body() misses it. Only a
+    // complete payload can count toward the auth-silent alarm (RUST-8Z).
+    let raw = response.bytes().map_err(|err| {
+        RemoteAccountSyncError::Transport(format!("read: {}", transport_cause_chain(&err)))
+    })?;
+    serde_json::from_slice(&raw).map_err(|err| {
+        RemoteAccountSyncError::Other(format!("decode: {}", transport_cause_chain(&err)))
     })
 }
 
@@ -7621,6 +7617,24 @@ mod tests {
         .expect_err("headroom-web's 403");
         server.join().unwrap();
         assert!(err.reached_headroom(), "{err:?}");
+    }
+
+    #[test]
+    fn account_sync_cut_body_does_not_trigger_the_auth_silent_alarm() {
+        let (port, server) = spawn_cut_response_server();
+        let err = super::fetch_remote_account_with_base_url(
+            "secret-token",
+            &IdentityPayload::default(),
+            &format!("http://127.0.0.1:{port}"),
+        )
+        .expect_err("the account response was cut");
+        server.join().unwrap();
+        assert!(!err.reached_headroom(), "{err:?}");
+        let RemoteAccountSyncError::Transport(detail) = err else {
+            panic!("expected a transport error, got {err:?}");
+        };
+        assert!(detail.contains(" <- "), "cause dropped: {detail}");
+        assert!(!detail.contains("secret-token"));
     }
 
     /// RUST-8Z: an account payload this build cannot parse says why.
