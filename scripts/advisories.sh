@@ -95,6 +95,13 @@ python() {
   #   trust_remote_code=False. The fix, 5.25.0, adds `kernels` and needs
   #   huggingface-hub>=2.4 and tokenizers>=0.23.1, which move Kompress's
   #   model loading and tokenization. Drop with the transformers>=5.25 bump.
+  # - GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940, pillow 13.0.0, macOS and
+  #   Windows locks: ImageMath's integer divide/modulo of INT32_MIN by -1
+  #   raises SIGFPE, a crash, not a memory write). No fixed pillow is
+  #   released (13.0.0 is the last affected; the fix is Pillow PR #10641).
+  #   Nothing calls ImageMath: headroom's image/, tokenizers/base.py and
+  #   tray/icon.py use Image and ImageDraw only, and no module in the venv
+  #   imports PIL.ImageMath. Drop with the bump to the first fixed pillow.
   local py pa targets target status=0
   # The submodule: the repo's own packaging/ dir imports as an empty namespace package.
   if python3 -c 'import packaging.requirements' 2>/dev/null; then py=(python3); else py=(uvx --with packaging python); fi
@@ -115,7 +122,8 @@ python() {
       --ignore-vuln PYSEC-2026-4405 \
       --ignore-vuln PYSEC-2026-4406 \
       --ignore-vuln GHSA-237m-2qxv-ww7c \
-      --ignore-vuln GHSA-p9cj-vqc4-6qf6 || status=1
+      --ignore-vuln GHSA-p9cj-vqc4-6qf6 \
+      --ignore-vuln GHSA-rr9w-vmjp-9cg9 || status=1
   done
   rm -rf "$targets"
   return "$status"
