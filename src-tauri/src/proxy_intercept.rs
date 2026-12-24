@@ -5590,7 +5590,12 @@ fn alias_unversioned_messages_path(buf: &mut Vec<u8>) {
     let Some(rest) = buf[path_start..].strip_prefix(b"/messages") else {
         return;
     };
-    if matches!(rest.first(), Some(b' ' | b'?' | b'/')) {
+    // OpenCode's transport can name a gateway whose own route is /messages.
+    // Preserve that path on both forwards. In particular, the wheel's
+    // /v1/messages/batches handler ignores the caller's upstream entirely.
+    if matches!(rest.first(), Some(b' ' | b'?' | b'/'))
+        && !request_has_header(buf, "x-headroom-base-url")
+    {
         buf.splice(path_start..path_start, b"/v1".iter().copied());
     }
 }
@@ -8163,6 +8168,59 @@ mod tests {
             "GET /readyz HTTP/1.1",
         ] {
             assert!(rewrite(line).starts_with(&format!("{line}\r\n")), "{line}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn messages_alias_preserves_explicit_gateway_routes() {
+        let (backend, address) = bind_ephemeral().await;
+        backend_port::set(address.port());
+        let (intercept, task) = start_plain_intercept().await;
+        let gateway = "X-Headroom-Base-URL: https://127.0.0.1:1\r\n";
+        let cases = [
+            ("/messages?beta=true", "", "/v1/messages?beta=true"),
+            ("/messages?beta=true", gateway, "/messages?beta=true"),
+            ("/messages/batches", gateway, "/messages/batches"),
+        ];
+        let received = timeout(Duration::from_secs(5), async {
+            let mut requests = Vec::new();
+            for (path, route, _) in cases {
+                let mut client = TcpStream::connect(intercept).await.unwrap();
+                let request = format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: kilo/test\r\n{route}Content-Length: 2\r\n\r\n{{}}"
+                );
+                client.write_all(request.as_bytes()).await.unwrap();
+                // Other tests can probe the process-wide backend port.
+                let (mut socket, mut buf) = loop {
+                    let (mut socket, _) = backend.accept().await.unwrap();
+                    let buf = read_until_header_end(&mut socket).await;
+                    if extract_header_value(&buf, "user-agent").as_deref() == Some("kilo/test") {
+                        break (socket, buf);
+                    }
+                };
+                let end = find_header_end(&buf).unwrap() + 4;
+                let buffered = buf.len();
+                buf.resize(end + 2, 0);
+                socket.read_exact(&mut buf[buffered..]).await.unwrap();
+                requests.push(buf);
+            }
+            requests
+        }).await;
+        task.abort();
+        backend_port::reset_for_tests();
+        for ((_, route, expected), mut buf) in cases.into_iter().zip(received.unwrap()) {
+            assert!(buf.ends_with(b"\r\n\r\n{}"));
+            let parsed = parse_request_head(&buf).unwrap();
+            assert_eq!(parsed.path, expected);
+            assert_eq!(parsed.content_length, Some(2));
+            if !route.is_empty() {
+                let (base, original) = take_plugin_route(&mut buf).unwrap();
+                assert_eq!(
+                    plugin_direct_url(&base, original.as_deref(), &parsed.path),
+                    Some(format!("https://127.0.0.1:1{expected}"))
+                );
+            }
         }
     }
 
