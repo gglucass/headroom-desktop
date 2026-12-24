@@ -2342,10 +2342,10 @@ async fn handle(
     let head_read = accepted_at.elapsed();
 
     // Reject requests that didn't target the loopback listener or that carry
-    // a browser Origin. This blocks DNS-rebinding attacks where an attacker
-    // page resolves its hostname to 127.0.0.1 and drives the intercept from
-    // a user's browser; CLI clients never set Origin and always send a
-    // loopback Host.
+    // a browser Origin other than our own. This blocks DNS-rebinding attacks
+    // where an attacker page resolves its hostname to 127.0.0.1 and drives
+    // the intercept from a user's browser; CLI clients never set Origin and
+    // always send a loopback Host.
     if !request_is_loopback_safe(&buf) {
         let _ = client
             .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
@@ -5818,8 +5818,9 @@ fn is_claude_session_id(id: &str) -> bool {
 }
 
 /// Return true if the request's Host header targets the loopback listener
-/// and no browser Origin header is present. Protects against DNS-rebinding
-/// attacks that aim the user's browser at 127.0.0.1 via an attacker domain.
+/// and any browser Origin header names that same loopback origin. Protects
+/// against DNS-rebinding attacks that aim the user's browser at 127.0.0.1 via
+/// an attacker domain, and against cross-origin pages posting to us.
 fn request_is_loopback_safe(buf: &[u8]) -> bool {
     // Head only: `read_http_headers` over-reads into the body, and a
     // multi-byte character cut at the read boundary must not fail the check.
@@ -5828,22 +5829,29 @@ fn request_is_loopback_safe(buf: &[u8]) -> bool {
         return false;
     };
     let mut host: Option<&str> = None;
+    let mut origins: Vec<&str> = Vec::new();
     for line in text.lines() {
         if line.is_empty() {
             break;
         }
         let lower = line.to_ascii_lowercase();
         if lower.starts_with("origin:") {
-            return false;
+            origins.push(line["origin:".len()..].trim());
         }
         if host.is_none() && lower.starts_with("host:") {
             host = Some(line["host:".len()..].trim());
         }
     }
-    match host {
-        Some(value) => host_is_loopback(value),
-        None => false,
-    }
+    let Some(host) = host.filter(|host| host_is_loopback(host)) else {
+        return false;
+    };
+    // A browser sends Origin on every POST, same-origin ones too, so the
+    // backend's own /dashboard/settings page could not save (GH #237). Only
+    // a page from another origin is an attack; "null" never equals this.
+    let same_origin = format!("http://{host}");
+    origins
+        .iter()
+        .all(|origin| origin.eq_ignore_ascii_case(&same_origin))
 }
 
 /// Whether `url` names this machine: localhost, 127.0.0.0/8 or ::1, also
@@ -6429,6 +6437,32 @@ mod tests {
     fn origin_header_causes_rejection_even_on_loopback() {
         let req =
             b"POST / HTTP/1.1\r\nHost: 127.0.0.1:6767\r\nOrigin: https://evil.example.com\r\n\r\n";
+        assert!(!request_is_loopback_safe(req));
+    }
+
+    #[test]
+    fn same_origin_dashboard_post_is_accepted() {
+        // What a browser sends when /dashboard/settings saves (GH #237).
+        let req = b"POST /settings/apply HTTP/1.1\r\nHost: 127.0.0.1:6767\r\nOrigin: http://127.0.0.1:6767\r\n\r\n";
+        assert!(request_is_loopback_safe(req));
+        let req = b"POST /settings HTTP/1.1\r\nHost: localhost:6767\r\norigin: http://LOCALHOST:6767\r\n\r\n";
+        assert!(request_is_loopback_safe(req));
+    }
+
+    #[test]
+    fn other_origins_on_loopback_are_rejected() {
+        for origin in [
+            "http://localhost:6767",  // another origin, even if loopback
+            "http://127.0.0.1:3000",  // another local page
+            "https://127.0.0.1:6767", // another scheme
+            "null",                   // sandboxed iframe or file://
+        ] {
+            let req = format!(
+                "POST /settings HTTP/1.1\r\nHost: 127.0.0.1:6767\r\nOrigin: {origin}\r\n\r\n"
+            );
+            assert!(!request_is_loopback_safe(req.as_bytes()), "{origin}");
+        }
+        let req = b"POST /settings HTTP/1.1\r\nOrigin: http://127.0.0.1:6767\r\nOrigin: https://evil.example.com\r\nHost: 127.0.0.1:6767\r\n\r\n";
         assert!(!request_is_loopback_safe(req));
     }
 
