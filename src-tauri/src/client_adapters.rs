@@ -2944,12 +2944,9 @@ fn strip_headroom_hook_from_settings(settings_path: &Path) -> Result<bool> {
 /// user hook in the same matcher group stays), pruning empty `PreToolUse`/`hooks`
 /// containers. Returns whether the file changed.
 fn remove_pre_tool_use_markers(settings_path: &Path, markers: &[&str]) -> Result<bool> {
-    if !held_or_exists(settings_path) {
+    let Some(raw) = read_hook_settings_for_removal(settings_path)? else {
         return Ok(false);
-    }
-
-    let raw = read_held_or_disk(settings_path)
-        .with_context(|| format!("reading {}", settings_path.display()))?;
+    };
     if raw.trim().is_empty() {
         return Ok(false);
     }
@@ -8292,6 +8289,16 @@ fn guard_registered_in_hooks(hooks_path: &Path, command: &str) -> Result<bool> {
         .unwrap_or(false))
 }
 
+/// Only a missing file proves there are no hooks. Path::exists also returns
+/// false when an ACL or a symlink target's parent blocks the metadata lookup.
+fn read_hook_settings_for_removal(path: &Path) -> Result<Option<String>> {
+    match read_held_or_disk(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
 /// Strip the guard entries for `command` from a hooks file. Leaves any
 /// user-authored hooks intact and drops now-empty event arrays. `delete_if_empty`
 /// removes the whole file when nothing remains -- correct for Codex's standalone
@@ -8303,11 +8310,9 @@ fn remove_guard_hook_entries(
     delete_if_empty: bool,
     only_events: Option<&[&str]>,
 ) -> Result<()> {
-    if !held_or_exists(hooks_path) {
+    let Some(raw) = read_hook_settings_for_removal(hooks_path)? else {
         return Ok(());
-    }
-    let raw = read_held_or_disk(hooks_path)
-        .with_context(|| format!("reading {}", hooks_path.display()))?;
+    };
     let mut content = Value::Object(parse_json_object(&raw, hooks_path)?);
     let mut changed = false;
     let mut hooks_empty = false;
@@ -9820,6 +9825,14 @@ fn claude_remote_control_hook_command(phase: &str) -> String {
     )
 }
 
+fn remote_control_hook_failure_level(err: &anyhow::Error) -> log::Level {
+    if is_permission_denied(err) {
+        log::Level::Info
+    } else {
+        log::Level::Warn
+    }
+}
+
 /// Remove the script, and the command file only when it is ours: a user's own
 /// ~/.claude/commands/remote-control.md is never touched.
 fn remove_claude_remote_control_command() -> Result<()> {
@@ -9841,12 +9854,10 @@ fn remove_claude_remote_control_command() -> Result<()> {
             // the OS will not let us read (RUST-Z7, Windows access denied) is
             // no change of ours to fix, and the file stays untouched: local
             // log only.
-            let level = if is_permission_denied(&err) {
-                log::Level::Info
-            } else {
-                log::Level::Warn
-            };
-            log::log!(level, "removing the Remote Control hooks failed: {err:#}");
+            log::log!(
+                remote_control_hook_failure_level(&err),
+                "removing the Remote Control hooks failed: {err:#}"
+            );
             hooks_removed = false;
         }
     }
@@ -19490,20 +19501,59 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDe
         );
     }
 
-    /// RUST-Z7: a settings file the OS will not let us read must fail as a
-    /// permission denial, which the Remote Control removal logs locally.
+    #[test]
+    fn remote_control_hook_denials_are_local_but_other_failures_warn() {
+        use super::remote_control_hook_failure_level as level;
+        let error =
+            |kind| anyhow::Error::new(std::io::Error::from(kind)).context("reading settings");
+        assert_eq!(
+            level(&error(std::io::ErrorKind::PermissionDenied)),
+            log::Level::Info
+        );
+        assert_eq!(
+            level(&error(std::io::ErrorKind::InvalidData)),
+            log::Level::Warn
+        );
+    }
+
+    /// RUST-Z7: a settings file can be inaccessible even to a metadata
+    /// lookup while the hooks directory remains writable.
     #[cfg(unix)]
     #[test]
-    fn remove_guard_hook_entries_on_an_unreadable_file_is_a_permission_denial() {
-        use std::os::unix::fs::PermissionsExt;
+    fn remote_control_keeps_script_until_symlinked_settings_are_accessible() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
         let home = TestHome::new();
-        let path = home.path().join("settings.json");
-        std::fs::write(&path, "{}").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let err =
-            super::remove_guard_hook_entries(&path, "/x/headroom-remote-control", false, None)
-                .expect_err("unreadable");
-        assert!(is_permission_denied(&err), "{err:#}");
+        let dir = home.path().join("dotfiles");
+        fs::create_dir(&dir).unwrap();
+        let script = claude_remote_control_script_path();
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        let target = dir.join("settings.json");
+        let settings = claude_settings_path().with_file_name("settings.local.json");
+        let hooks = json!({"hooks": {"Stop": [{"hooks": [
+            {"command": claude_remote_control_hook_command("--stop")}
+        ]}]}});
+        fs::write(&target, hooks.to_string()).unwrap();
+        symlink(&target, &settings).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        if settings.try_exists().is_ok() {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("skipping: permissions are not enforced");
+            return;
+        }
+        let result =
+            super::remove_guard_hook_entries(&settings, "headroom-remote-control", false, None);
+        for _ in 0..2 {
+            remove_claude_remote_control_command().unwrap();
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(script.exists());
+        assert!(is_permission_denied(&result.unwrap_err()));
+        assert_eq!(read_settings_json(&settings), hooks);
+        remove_claude_remote_control_command().unwrap();
+        assert!(!script.exists());
+        assert!(settings.is_symlink());
+        assert_eq!(read_settings_json(&target), json!({}));
     }
 
     #[test]
