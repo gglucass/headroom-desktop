@@ -28,8 +28,8 @@ mammoth==1.13.0 \
     --hash=sha256:dd7629fa9d0a5e82207b3f481a9dcb8308fb43f6206258e062f11121efba9991
 markdownify==1.2.3 \
     --hash=sha256:a189a0bedfd14009030fde5f85bb6f77c56897cb839b5c25315dd7d4e3e290ba
-markitdown==0.1.9 \
-    --hash=sha256:52f59c48bea9cf887224c56247f648d68beb7aa7af5a12d414748210c83c20ea
+markitdown==0.1.10 \
+    --hash=sha256:06972598b8181beac613fb4187625516f88f9c541a62db667a53f0b7edba7a1d
 msal==1.39.0 \
     --hash=sha256:2d2577886906cd7293850dffa2da29119966c213bfc6ec0cecf8bf7621e1ca77
 msal-extensions==1.3.1 \

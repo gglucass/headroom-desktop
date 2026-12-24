@@ -2353,6 +2353,8 @@ async fn handle(
         return;
     }
 
+    alias_unversioned_messages_path(&mut buf);
+
     // Whether this is a Codex request. Parsed once here and reused for the
     // Codex plan capture, Codex-only bypass, counters, and response handling.
     let parsed_head = find_header_end(&buf).and_then(|end| parse_request_head(&buf[..end + 4]));
@@ -3326,16 +3328,12 @@ fn note_codex_prompt_outcome(
         Some(_) => "status",
     };
     let [err_type, err_code] = codex_error_class(error_body);
-    let class = if err_type == "-" && err_code == "-" {
-        kind.to_string()
-    } else {
-        format!("{kind}, {err_type}/{err_code}")
-    };
     // Starlette's plain-text 500 is an exception the backend's handler did not
     // catch (RUST-R7). uvicorn logs its traceback to stderr, which only the
     // spawn's capture in the runtime logs dir holds, not `proxy-<port>.log`.
-    let backend_traceback =
-        (status == Some(500) && error_body == b"Internal Server Error").then(|| {
+    let bare_500 = status == Some(500) && error_body == b"Internal Server Error";
+    let backend_traceback = bare_500
+        .then(|| {
             let runtime = crate::tool_manager::ManagedRuntime::bootstrap_root(
                 &crate::storage::app_data_dir(),
             );
@@ -3343,8 +3341,15 @@ fn note_codex_prompt_outcome(
                 .and_then(|log| crate::log_text_since(&log, 0))
                 .as_deref()
                 .and_then(newest_traceback)
-                .unwrap_or_else(|| "no traceback in proxy log".into())
-        });
+        })
+        .flatten();
+    let fingerprint =
+        codex_failure_fingerprint(kind, &err_type, &err_code, backend_traceback.as_deref());
+    let class = match fingerprint.get(4) {
+        Some(exception) => format!("{kind}, {exception}"),
+        None if err_type == "-" && err_code == "-" => kind.to_string(),
+        None => format!("{kind}, {err_type}/{err_code}"),
+    };
     sentry::with_scope(
         |scope| {
             scope.set_tag("codex_failure_kind", kind);
@@ -3352,13 +3357,19 @@ fn note_codex_prompt_outcome(
                 scope.set_tag("upstream_status", status);
             }
             scope.set_tag("upstream_request_path", req_path);
-            if let Some(traceback) = &backend_traceback {
+            if bare_500 {
                 // Under a key already in the project's safeFields: sent as
                 // `backend_traceback`, the server scrubber turned every 0.9.69
                 // event into [Filtered]. `newest_traceback` keeps only file
                 // basenames, functions and the exception class, so nothing
                 // here needs the scrubber.
-                scope.set_extra("stderr_tail_redacted", traceback.as_str().into());
+                scope.set_extra(
+                    "stderr_tail_redacted",
+                    backend_traceback
+                        .as_deref()
+                        .unwrap_or("no traceback in proxy log")
+                        .into(),
+                );
             }
             if !error_body.is_empty() {
                 scope.set_tag("upstream_error_shape", codex_error_shape_tag(error_body));
@@ -3374,7 +3385,7 @@ fn note_codex_prompt_outcome(
                 scope.set_extra("head_error", format!("{err_kind:?}").into());
                 scope.set_extra("head_wait_ms", (waited.as_millis() as u64).into());
             }
-            scope.set_fingerprint(Some(&["codex-prompts-failing", kind, &err_type, &err_code]));
+            scope.set_fingerprint(Some(&fingerprint));
         },
         || {
             sentry::capture_message(
@@ -3385,6 +3396,21 @@ fn note_codex_prompt_outcome(
             );
         },
     );
+}
+
+/// Sentry key for a failing-Codex streak. A bare 500's uncaught exception
+/// class joins it, so each wheel bug files apart: RUST-R7 held them all, and
+/// fixing one could never resolve it. Every other streak keeps its old key.
+fn codex_failure_fingerprint<'a>(
+    kind: &'a str,
+    err_type: &'a str,
+    err_code: &'a str,
+    traceback: Option<&'a str>,
+) -> Vec<&'a str> {
+    let mut key = vec!["codex-prompts-failing", kind, err_type, err_code];
+    // `newest_traceback` ends its block with the exception class.
+    key.extend(traceback.and_then(|t| t.lines().last()));
+    key
 }
 
 /// Extract filenames, frame locations and the exception class. Python can
@@ -5550,6 +5576,30 @@ fn ollama_codex_direct_base(preserved: Option<&str>) -> String {
         .to_string()
 }
 
+/// Rewrite a request line's `/messages...` path to `/v1/messages...`.
+/// Clients built on @ai-sdk/anthropic (Kilo Code, stock OpenCode) read our
+/// `ANTHROPIC_BASE_URL=http://127.0.0.1:6767` from the shell but expect the
+/// base to end in `/v1`, so they post `/messages` and every request 404'd
+/// (verified against Kilo CLI 7.11.2). Claude Code's own `/v1/messages` is
+/// untouched.
+fn alias_unversioned_messages_path(buf: &mut Vec<u8>) {
+    let Some(space) = buf.iter().position(|&b| b == b' ') else {
+        return;
+    };
+    let path_start = space + 1;
+    let Some(rest) = buf[path_start..].strip_prefix(b"/messages") else {
+        return;
+    };
+    // OpenCode's transport can name a gateway whose own route is /messages.
+    // Preserve that path on both forwards. In particular, the wheel's
+    // /v1/messages/batches handler ignores the caller's upstream entirely.
+    if matches!(rest.first(), Some(b' ' | b'?' | b'/'))
+        && !request_has_header(buf, "x-headroom-base-url")
+    {
+        buf.splice(path_start..path_start, b"/v1".iter().copied());
+    }
+}
+
 /// Append `header_line` as the last request header unless a header named
 /// `guard_name` is already present. No-op if the terminator is missing.
 fn stamp_request_header(buf: &mut Vec<u8>, guard_name: &str, header_line: &'static [u8]) {
@@ -5933,21 +5983,22 @@ mod tests {
     }
 
     use super::{
-        accept_connections, bearer_value_changed, bind_intercept, classify_held_port,
-        codex_error_class, codex_error_shape_tag, codex_error_summary, codex_failure_kind,
-        codex_inband_message, codex_prompt_failed, codex_snapshot_from_usage_payload,
-        codex_window_label, decode_codex_plan_tier, extract_bearer, extract_header_value,
-        find_header_end, grok_upstream_header, held_by_our_other_window, intercept_request_counts,
-        is_ccr_retrieve_path, is_claude_session_id, is_client_probe_path, is_codex_request_head,
-        is_codex_sse_response, is_compression_refused_error, is_counted_request,
-        is_failed_request_status, is_geo_blocked_anthropic_error, is_geo_blocked_codex_error,
-        is_geo_blocked_opencode_error, is_grok_inference_path, is_grok_request,
-        is_hop_by_hop_request_header, is_hop_by_hop_response_header, is_local_proxy_path,
-        is_missing_auth_error, is_openai_path, is_outdated_opencode_error, is_prompt_request_head,
-        is_quota_exhausted_error, is_reportable_upstream_error, is_vscode_claude_ua,
-        newest_traceback, ollama_codex_direct_base, os_error_key, parse_codex_rate_limit_headers,
-        parse_request_head, parse_response_status, plugin_direct_url, probe_port,
-        read_http_headers, request_has_header, request_is_loopback_safe, request_uses_chatgpt_auth,
+        accept_connections, alias_unversioned_messages_path, bearer_value_changed, bind_intercept,
+        classify_held_port, codex_error_class, codex_error_shape_tag, codex_error_summary,
+        codex_failure_fingerprint, codex_failure_kind, codex_inband_message, codex_prompt_failed,
+        codex_snapshot_from_usage_payload, codex_window_label, decode_codex_plan_tier,
+        extract_bearer, extract_header_value, find_header_end, grok_upstream_header,
+        held_by_our_other_window, intercept_request_counts, is_ccr_retrieve_path,
+        is_claude_session_id, is_client_probe_path, is_codex_request_head, is_codex_sse_response,
+        is_compression_refused_error, is_counted_request, is_failed_request_status,
+        is_geo_blocked_anthropic_error, is_geo_blocked_codex_error, is_geo_blocked_opencode_error,
+        is_grok_inference_path, is_grok_request, is_hop_by_hop_request_header,
+        is_hop_by_hop_response_header, is_local_proxy_path, is_missing_auth_error, is_openai_path,
+        is_outdated_opencode_error, is_prompt_request_head, is_quota_exhausted_error,
+        is_reportable_upstream_error, is_vscode_claude_ua, newest_traceback,
+        ollama_codex_direct_base, os_error_key, parse_codex_rate_limit_headers, parse_request_head,
+        parse_response_status, plugin_direct_url, probe_port, read_http_headers,
+        request_has_header, request_is_loopback_safe, request_uses_chatgpt_auth,
         response_content_type, sanitize_stale_tool_references, should_report_throttled,
         should_report_upstream_error, stamp_client_header, stamp_codex_client_header,
         stamp_headroom_bypass_header, stamp_request_header, strip_request_header,
@@ -8098,6 +8149,82 @@ mod tests {
     }
 
     #[test]
+    fn alias_unversioned_messages_path_adds_v1_only_to_messages_paths() {
+        let rewrite = |line: &str| {
+            let mut buf = format!("{line}\r\nHost: 127.0.0.1\r\n\r\n").into_bytes();
+            alias_unversioned_messages_path(&mut buf);
+            String::from_utf8(buf).unwrap()
+        };
+        // The Kilo Code / @ai-sdk/anthropic shapes.
+        assert!(rewrite("POST /messages HTTP/1.1").starts_with("POST /v1/messages HTTP/1.1\r\n"));
+        assert!(rewrite("POST /messages?beta=true HTTP/1.1")
+            .starts_with("POST /v1/messages?beta=true HTTP/1.1\r\n"));
+        assert!(rewrite("POST /messages/count_tokens HTTP/1.1")
+            .starts_with("POST /v1/messages/count_tokens HTTP/1.1\r\n"));
+        // Already versioned, or only sharing the prefix: unchanged.
+        for line in [
+            "POST /v1/messages?beta=true HTTP/1.1",
+            "POST /messagesx HTTP/1.1",
+            "GET /readyz HTTP/1.1",
+        ] {
+            assert!(rewrite(line).starts_with(&format!("{line}\r\n")), "{line}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn messages_alias_preserves_explicit_gateway_routes() {
+        let (backend, address) = bind_ephemeral().await;
+        backend_port::set(address.port());
+        let (intercept, task) = start_plain_intercept().await;
+        let gateway = "X-Headroom-Base-URL: https://127.0.0.1:1\r\n";
+        let cases = [
+            ("/messages?beta=true", "", "/v1/messages?beta=true"),
+            ("/messages?beta=true", gateway, "/messages?beta=true"),
+            ("/messages/batches", gateway, "/messages/batches"),
+        ];
+        let received = timeout(Duration::from_secs(5), async {
+            let mut requests = Vec::new();
+            for (path, route, _) in cases {
+                let mut client = TcpStream::connect(intercept).await.unwrap();
+                let request = format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: kilo/test\r\n{route}Content-Length: 2\r\n\r\n{{}}"
+                );
+                client.write_all(request.as_bytes()).await.unwrap();
+                // Other tests can probe the process-wide backend port.
+                let (mut socket, mut buf) = loop {
+                    let (mut socket, _) = backend.accept().await.unwrap();
+                    let buf = read_until_header_end(&mut socket).await;
+                    if extract_header_value(&buf, "user-agent").as_deref() == Some("kilo/test") {
+                        break (socket, buf);
+                    }
+                };
+                let end = find_header_end(&buf).unwrap() + 4;
+                let buffered = buf.len();
+                buf.resize(end + 2, 0);
+                socket.read_exact(&mut buf[buffered..]).await.unwrap();
+                requests.push(buf);
+            }
+            requests
+        }).await;
+        task.abort();
+        backend_port::reset_for_tests();
+        for ((_, route, expected), mut buf) in cases.into_iter().zip(received.unwrap()) {
+            assert!(buf.ends_with(b"\r\n\r\n{}"));
+            let parsed = parse_request_head(&buf).unwrap();
+            assert_eq!(parsed.path, expected);
+            assert_eq!(parsed.content_length, Some(2));
+            if !route.is_empty() {
+                let (base, original) = take_plugin_route(&mut buf).unwrap();
+                assert_eq!(
+                    plugin_direct_url(&base, original.as_deref(), &parsed.path),
+                    Some(format!("https://127.0.0.1:1{expected}"))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn stamp_request_header_grok_base_url_and_client() {
         let mut buf =
             b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:6767\r\nUser-Agent: grok-shell/0.2.112 (macos; aarch64)\r\nAuthorization: Bearer eyJ0eXAiOiJhdCtqd3QifQ.x.y\r\n\r\n{}"
@@ -8583,6 +8710,32 @@ mod tests {
             | OSError: boom\n    +------\nINFO:     127.0.0.1:5000 - \"POST /v1/responses HTTP/1.1\" 500\n";
         assert!(!newest_traceback(group).unwrap().contains("INFO"));
         assert_eq!(newest_traceback("2026-11-30 - INFO - fine\n"), None);
+    }
+
+    #[test]
+    fn codex_failure_fingerprint_files_each_uncaught_exception_apart() {
+        // RUST-R7 on 0.9.72: a soft-limit passthrough whose send raised ReadError.
+        let log = "ERROR:    Exception in ASGI application\n\
+            Traceback (most recent call last):\n  \
+            File \"/venv/headroom/proxy/handlers/openai.py\", line 12584, in handle_passthrough\n    \
+            response = await passthrough_client.send(_upstream_request, stream=True)\n\
+            httpx.ReadError\n";
+        let traceback = newest_traceback(log);
+        assert_eq!(
+            codex_failure_fingerprint("status", "-", "-", traceback.as_deref()),
+            [
+                "codex-prompts-failing",
+                "status",
+                "-",
+                "-",
+                "httpx.ReadError"
+            ]
+        );
+        // No traceback found, and every non-500 streak: the key they always had.
+        assert_eq!(
+            codex_failure_fingerprint("stream_error", "api_error", "x", None),
+            ["codex-prompts-failing", "stream_error", "api_error", "x"]
+        );
     }
 
     #[test]

@@ -885,13 +885,6 @@ impl AppState {
         }
         self.tool_manager.ensure_codex_skill_nudges();
         self.tool_manager.hide_ponytail_band_once();
-        // npm can take a minute, and this runs before the proxy starts. One
-        // thread: both helpers rewrite the same agent configs.
-        let tools = self.tool_manager.clone();
-        std::thread::spawn(move || {
-            tools.ensure_context7_registration();
-            tools.ensure_serena_registration();
-        });
 
         // Heals installs already in the field: older installs and pre-fix venv
         // swaps never vendored the MSVC runtime DLLs, so on a redist-less
@@ -916,6 +909,14 @@ impl AppState {
             // (and stripped) Sentry event from the FileLogger forwarder.
             log::info!("headroom MCP configuration failed: {err:#}");
         }
+
+        // These helpers and the MCP refresh above rewrite the same agent
+        // configs. Start them in sequence, off-thread since npm can take a minute.
+        let tools = self.tool_manager.clone();
+        std::thread::spawn(move || {
+            tools.ensure_context7_registration();
+            tools.ensure_serena_registration();
+        });
 
         // Seed the output-shaper savings baseline BEFORE starting the proxy.
         // This is the launch path for already-installed users (start_bootstrap

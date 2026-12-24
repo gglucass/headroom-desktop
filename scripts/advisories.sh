@@ -74,6 +74,34 @@ python() {
   #   imports none of those modules, and fastapi.responses only refers to it
   #   for ORJSONResponse, which headroom does not use. Drop with the bump to
   #   the first fixed orjson.
+  # - GHSA-237m-2qxv-ww7c (CVE-2026-89032, litellm 1.90.7, macOS and
+  #   Windows locks: the semantic cache keys on a tenant scope the PROXY
+  #   SERVER's virtual-key metadata never fills, so one tenant reads
+  #   another's cached response). The code is Cache.get_cache_key in
+  #   litellm/caching/caching.py, live only once litellm.cache is set;
+  #   headroom never sets it, never imports litellm.caching, never passes
+  #   caching=, and its one litellm.proxy reference is the asgi.py
+  #   docstring (see GHSA-g5ff-637f-6q2m). The fix, 1.101.0, adds boto3 and
+  #   botocore to the closure and is the cp310-abi3 native wheel with the
+  #   price-map churn above. The Linux lock's 1.88.6 predates the bug.
+  #   Drop with the locks' move to >=1.101.0.
+  # - GHSA-p9cj-vqc4-6qf6 (CVE-2026-145808, transformers 5.12.1, every
+  #   lock: `transformers serve` ignores its force_model pin in /load_model
+  #   and /v1/audio/transcriptions). Those handlers live in
+  #   transformers/cli/serving and run only under the `transformers serve`
+  #   command, which nothing starts; no module outside transformers/cli
+  #   imports them, and headroom uses only AutoModel/AutoTokenizer/
+  #   AutoProcessor/AutoModelForSequenceClassification, with
+  #   trust_remote_code=False. The fix, 5.25.0, adds `kernels` and needs
+  #   huggingface-hub>=2.4 and tokenizers>=0.23.1, which move Kompress's
+  #   model loading and tokenization. Drop with the transformers>=5.25 bump.
+  # - GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940, pillow 13.0.0, macOS and
+  #   Windows locks: ImageMath's integer divide/modulo of INT32_MIN by -1
+  #   raises SIGFPE, a crash, not a memory write). No fixed pillow is
+  #   released (13.0.0 is the last affected; the fix is Pillow PR #10641).
+  #   Nothing calls ImageMath: headroom's image/, tokenizers/base.py and
+  #   tray/icon.py use Image and ImageDraw only, and no module in the venv
+  #   imports PIL.ImageMath. Drop with the bump to the first fixed pillow.
   local py pa targets target status=0
   # The submodule: the repo's own packaging/ dir imports as an empty namespace package.
   if python3 -c 'import packaging.requirements' 2>/dev/null; then py=(python3); else py=(uvx --with packaging python); fi
@@ -92,7 +120,10 @@ python() {
       --ignore-vuln GHSA-g5ff-637f-6q2m \
       --ignore-vuln PYSEC-2026-4403 \
       --ignore-vuln PYSEC-2026-4405 \
-      --ignore-vuln PYSEC-2026-4406 || status=1
+      --ignore-vuln PYSEC-2026-4406 \
+      --ignore-vuln GHSA-237m-2qxv-ww7c \
+      --ignore-vuln GHSA-p9cj-vqc4-6qf6 \
+      --ignore-vuln GHSA-rr9w-vmjp-9cg9 || status=1
   done
   rm -rf "$targets"
   return "$status"

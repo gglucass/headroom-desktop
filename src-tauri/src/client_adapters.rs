@@ -2944,12 +2944,9 @@ fn strip_headroom_hook_from_settings(settings_path: &Path) -> Result<bool> {
 /// user hook in the same matcher group stays), pruning empty `PreToolUse`/`hooks`
 /// containers. Returns whether the file changed.
 fn remove_pre_tool_use_markers(settings_path: &Path, markers: &[&str]) -> Result<bool> {
-    if !held_or_exists(settings_path) {
+    let Some(raw) = read_hook_settings_for_removal(settings_path)? else {
         return Ok(false);
-    }
-
-    let raw = read_held_or_disk(settings_path)
-        .with_context(|| format!("reading {}", settings_path.display()))?;
+    };
     if raw.trim().is_empty() {
         return Ok(false);
     }
@@ -3359,10 +3356,31 @@ fn write_setup_state(state: &ClientSetupState) -> Result<()> {
     atomic_write(&path, &payload)
 }
 
+struct HeldWrite {
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+    unregistered_scripts: Vec<PathBuf>,
+}
+
 thread_local! {
-    /// The file a `coalesce_writes` scope holds back, and its pending contents.
-    static HELD_WRITE: std::cell::RefCell<Option<(PathBuf, Option<Vec<u8>>)>> =
+    static HELD_WRITE: std::cell::RefCell<Option<HeldWrite>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// A hook removed from the held copy is still registered on disk until
+/// the final rename succeeds. A failed flush must leave its script runnable.
+fn remove_unregistered_script(path: &Path) {
+    let queued = HELD_WRITE.with(|held| {
+        if let Some(write) = held.borrow_mut().as_mut() {
+            write.unregistered_scripts.push(path.to_owned());
+            true
+        } else {
+            false
+        }
+    });
+    if !queued {
+        remove_owned_script(path);
+    }
 }
 
 /// Run `f` with every `atomic_write` of `path` held in memory, then write it
@@ -3384,14 +3402,27 @@ fn coalesce_writes<T>(path: PathBuf, f: impl FnOnce() -> Result<T>) -> Result<T>
     if HELD_WRITE.with(|held| held.borrow().is_some()) {
         return f();
     }
-    HELD_WRITE.with(|held| *held.borrow_mut() = Some((path.clone(), None)));
+    HELD_WRITE.with(|held| {
+        *held.borrow_mut() = Some(HeldWrite {
+            path: path.clone(),
+            bytes: None,
+            unregistered_scripts: Vec::new(),
+        });
+    });
     let release = Release;
     let result = f();
     let pending = HELD_WRITE
         .with(|held| held.borrow_mut().take())
-        .and_then(|(_, bytes)| bytes);
+        .expect("coalesced write still held");
     drop(release);
-    let flushed = pending.map_or(Ok(()), |bytes| atomic_write(&path, &bytes));
+    let flushed = pending
+        .bytes
+        .map_or(Ok(()), |bytes| atomic_write(&path, &bytes));
+    if flushed.is_ok() {
+        for script in pending.unregistered_scripts {
+            remove_owned_script(&script);
+        }
+    }
     match (result, flushed) {
         (Ok(value), flushed) => flushed.map(|()| value),
         (Err(err), flushed) => {
@@ -3408,7 +3439,7 @@ fn coalesce_writes<T>(path: PathBuf, f: impl FnOnce() -> Result<T>) -> Result<T>
 
 fn held_bytes(path: &Path) -> Option<Vec<u8>> {
     HELD_WRITE.with(|held| match held.borrow().as_ref() {
-        Some((held_path, bytes)) if held_path == path => bytes.clone(),
+        Some(write) if write.path == path => write.bytes.clone(),
         _ => None,
     })
 }
@@ -3436,8 +3467,8 @@ fn held_or_exists(path: &Path) -> bool {
 /// user's shell or client startup.
 pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
     let held = HELD_WRITE.with(|held| match held.borrow_mut().as_mut() {
-        Some((held_path, bytes)) if held_path == path => {
-            *bytes = Some(contents.to_vec());
+        Some(write) if write.path == path => {
+            write.bytes = Some(contents.to_vec());
             true
         }
         _ => false,
@@ -6256,17 +6287,23 @@ fn configure_codex_provider_block() -> Result<(Vec<String>, Vec<String>, Vec<Cod
 /// HEADROOM_BEACON: on by default upstream, and the MCP server reports to it
 /// (the proxy already runs with it off). HEADROOM_MCP_STATS: hides
 /// `headroom_stats`, whose figures are scoped differently from the app's
-/// savings; wheels before upstream #4954 ignore it.
-pub(crate) const MCP_PINNED_ENV: [(&str, &str); 2] =
-    [("HEADROOM_BEACON", "off"), ("HEADROOM_MCP_STATS", "off")];
+/// savings; wheels before upstream #4954 ignore it. OPENBLAS_NUM_THREADS:
+/// the `headroom` CLI imports numpy, whose OpenBLAS on Windows commits
+/// ~30 MB per CPU thread at import (numpy #13432), and every agent session
+/// starts its own server: ~600 MB each, 22 GB across 37 sessions on a
+/// customer's laptop (2026-12-17). The server does no BLAS work.
+pub(crate) const MCP_PINNED_ENV: [(&str, &str); 3] = [
+    ("HEADROOM_BEACON", "off"),
+    ("HEADROOM_MCP_STATS", "off"),
+    ("OPENBLAS_NUM_THREADS", "1"),
+];
 
 /// Rewrite the `command` of the `[mcp_servers.headroom]` table in
 /// `~/.codex/config.toml` to the absolute `entrypoint`. The upstream Python
 /// registrar writes a bare `command = "headroom"` that relies on PATH; when
 /// the managed runtime relocates, `~/.local/bin/headroom` dangles and Codex
-/// fails to start the MCP server with `No such file or directory`. Desktop
-/// re-runs `mcp install` on every launch, so pinning the absolute path here
-/// self-heals the config. No-op when the config or table is absent. Targets
+/// fails to start the MCP server with `No such file or directory`. Pin the
+/// absolute path after registration. No-op when the config or table is absent. Targets
 /// the table by header rather than the Headroom marker block, which the
 /// upstream registrar can mis-place around unrelated user tables.
 pub fn pin_codex_mcp_command(entrypoint: &Path) -> Result<Option<String>> {
@@ -6277,11 +6314,55 @@ pub fn pin_codex_mcp_command(entrypoint: &Path) -> Result<Option<String>> {
 /// [`pin_grok_mcp_command`]: both CLIs read the same `[mcp_servers.headroom]`
 /// table shape. Also pins [`MCP_PINNED_ENV`] in its `[mcp_servers.headroom.env]`.
 fn pin_toml_mcp_command(path: &Path, entrypoint: &Path) -> Result<Option<String>> {
+    pin_toml_mcp(path, entrypoint, false)
+}
+
+/// Desktop updates on the same wheel skip registration. Refresh only the
+/// environment of servers already pointing at our managed entrypoint.
+pub(crate) fn refresh_toml_mcp_env(entrypoint: &Path) {
+    for path in [codex_config_toml_path(), grok_config_toml_path()] {
+        if let Err(err) = pin_toml_mcp(&path, entrypoint, true) {
+            log::info!("could not refresh the MCP env in {}: {err}", path.display());
+        }
+    }
+}
+
+fn pin_toml_mcp(path: &Path, entrypoint: &Path, env_only: bool) -> Result<Option<String>> {
+    // A concurrent connector toggle can otherwise publish its pre-pin copy
+    // after us, or lose its routing change to our read-modify-write.
+    let _setup = setup_write_lock();
     if !path.exists() {
         return Ok(None);
     }
     let content =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let expected = if env_only {
+        let mut config: toml::Value = toml::from_str(&content).context(UNPARSEABLE_SETTINGS)?;
+        let Some(server) = config
+            .get_mut("mcp_servers")
+            .and_then(|m| m.get_mut("headroom"))
+        else {
+            return Ok(None);
+        };
+        if server.get("command").and_then(toml::Value::as_str)
+            != Some(entrypoint.to_string_lossy().as_ref())
+        {
+            return Ok(None);
+        }
+        let Some(env) = server.get_mut("env").and_then(toml::Value::as_table_mut) else {
+            return Ok(None);
+        };
+        if MCP_PINNED_ENV
+            .iter()
+            .all(|&(key, value)| env.get(key).and_then(toml::Value::as_str) == Some(value))
+        {
+            return Ok(None);
+        }
+        env.extend(MCP_PINNED_ENV.map(|(key, value)| (key.to_owned(), toml::Value::from(value))));
+        Some(config)
+    } else {
+        None
+    };
 
     let target_line = format!(
         "command = {}",
@@ -6307,9 +6388,11 @@ fn pin_toml_mcp_command(path: &Path, entrypoint: &Path) -> Result<Option<String>
             continue;
         }
         let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_headroom_table = trimmed == "[mcp_servers.headroom]";
-            in_env_table = trimmed == "[mcp_servers.headroom.env]";
+        // A trailing comment still starts a new table. Staying in our env
+        // here would delete another server's OPENBLAS_NUM_THREADS setting.
+        if trimmed.starts_with('[') {
+            in_headroom_table = toml_header_names(trimmed, "mcp_servers.headroom");
+            in_env_table = toml_header_names(trimmed, "mcp_servers.headroom.env");
             out.push(line.to_string());
             if in_env_table {
                 out.extend(MCP_PINNED_ENV.map(|(key, value)| format!("{key} = \"{value}\"")));
@@ -6323,7 +6406,7 @@ fn pin_toml_mcp_command(path: &Path, entrypoint: &Path) -> Result<Option<String>
         {
             continue;
         }
-        if in_headroom_table {
+        if in_headroom_table && !env_only {
             match trimmed
                 .split_once('=')
                 .map(|(key, value)| (key.trim(), value))
@@ -6344,7 +6427,7 @@ fn pin_toml_mcp_command(path: &Path, entrypoint: &Path) -> Result<Option<String>
         out.push(line.to_string());
     }
 
-    if !replaced {
+    if !replaced && !env_only {
         return Ok(None);
     }
     let mut rebuilt = out.join("\n");
@@ -6356,13 +6439,19 @@ fn pin_toml_mcp_command(path: &Path, entrypoint: &Path) -> Result<Option<String>
     }
     // Never publish a config Codex can't parse — bail and leave the user's
     // file untouched instead.
-    toml::from_str::<toml::Value>(&rebuilt).with_context(|| {
+    let parsed = toml::from_str::<toml::Value>(&rebuilt).with_context(|| {
         format!(
             "rebuilt {} is not valid TOML; refusing to overwrite",
             path.display()
         )
     })?;
+    if expected.is_some_and(|config| config != parsed) {
+        anyhow::bail!("MCP environment refresh would change other settings");
+    }
     let _ = backup_if_exists(path)?;
+    if std::fs::read_to_string(path)? != content {
+        anyhow::bail!("MCP config changed during rewrite");
+    }
     atomic_write(path, rebuilt.as_bytes())?;
     Ok(Some(path.display().to_string()))
 }
@@ -8234,6 +8323,16 @@ fn guard_registered_in_hooks(hooks_path: &Path, command: &str) -> Result<bool> {
         .unwrap_or(false))
 }
 
+/// Only a missing file proves there are no hooks. Path::exists also returns
+/// false when an ACL or a symlink target's parent blocks the metadata lookup.
+fn read_hook_settings_for_removal(path: &Path) -> Result<Option<String>> {
+    match read_held_or_disk(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
 /// Strip the guard entries for `command` from a hooks file. Leaves any
 /// user-authored hooks intact and drops now-empty event arrays. `delete_if_empty`
 /// removes the whole file when nothing remains -- correct for Codex's standalone
@@ -8245,11 +8344,9 @@ fn remove_guard_hook_entries(
     delete_if_empty: bool,
     only_events: Option<&[&str]>,
 ) -> Result<()> {
-    if !held_or_exists(hooks_path) {
+    let Some(raw) = read_hook_settings_for_removal(hooks_path)? else {
         return Ok(());
-    }
-    let raw = read_held_or_disk(hooks_path)
-        .with_context(|| format!("reading {}", hooks_path.display()))?;
+    };
     let mut content = Value::Object(parse_json_object(&raw, hooks_path)?);
     let mut changed = false;
     let mut hooks_empty = false;
@@ -9762,6 +9859,14 @@ fn claude_remote_control_hook_command(phase: &str) -> String {
     )
 }
 
+fn remote_control_hook_failure_level(err: &anyhow::Error) -> log::Level {
+    if is_permission_denied(err) {
+        log::Level::Info
+    } else {
+        log::Level::Warn
+    }
+}
+
 /// Remove the script, and the command file only when it is ours: a user's own
 /// ~/.claude/commands/remote-control.md is never touched.
 fn remove_claude_remote_control_command() -> Result<()> {
@@ -9779,13 +9884,19 @@ fn remove_claude_remote_control_command() -> Result<()> {
             Some(&["Stop", "UserPromptSubmit"]),
         ) {
             // `{err:#}`: the bare top context read only "reading
-            // ~/.claude/settings.json" and hid why (RUST-W9).
-            log::warn!("removing the Remote Control hooks failed: {err:#}");
+            // ~/.claude/settings.json" and hid why (RUST-W9). A settings file
+            // the OS will not let us read (RUST-Z7, Windows access denied) is
+            // no change of ours to fix, and the file stays untouched: local
+            // log only.
+            log::log!(
+                remote_control_hook_failure_level(&err),
+                "removing the Remote Control hooks failed: {err:#}"
+            );
             hooks_removed = false;
         }
     }
     if hooks_removed && script.exists() {
-        remove_owned_script(&script);
+        remove_unregistered_script(&script);
     }
     for command in [
         claude_remote_control_command_path(),
@@ -19425,6 +19536,97 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDe
     }
 
     #[test]
+    fn remote_control_script_survives_a_failed_settings_flush() {
+        let _home = TestHome::new();
+        let settings = super::claude_settings_path();
+        let saved = settings.with_extension("saved");
+        let script = super::claude_remote_control_script_path();
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        let hooks = json!({"hooks": {"Stop": [{"hooks": [
+            {"command": script.display().to_string()}
+        ]}]}});
+        fs::write(&settings, hooks.to_string()).unwrap();
+        let result = super::coalesce_writes(settings.clone(), || {
+            super::remove_claude_remote_control_command()?;
+            assert_eq!(super::read_held_or_disk(&settings)?, "{}");
+            // Block the final rename after the removal and backup succeeded.
+            fs::rename(&settings, &saved)?;
+            fs::create_dir(&settings)?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        fs::remove_dir(&settings).unwrap();
+        fs::rename(&saved, &settings).unwrap();
+        assert_eq!(read_settings_json(&settings), hooks);
+        assert!(script.exists(), "on-disk hook lost its executable");
+
+        super::coalesce_writes(settings.clone(), || {
+            super::remove_claude_remote_control_command()?;
+            assert!(script.exists(), "script removed before the flush");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(read_settings_json(&settings), json!({}));
+        assert!(!script.exists());
+    }
+
+    #[test]
+    fn remote_control_hook_denials_are_local_but_other_failures_warn() {
+        use super::remote_control_hook_failure_level as level;
+        let error =
+            |kind| anyhow::Error::new(std::io::Error::from(kind)).context("reading settings");
+        assert_eq!(
+            level(&error(std::io::ErrorKind::PermissionDenied)),
+            log::Level::Info
+        );
+        assert_eq!(
+            level(&error(std::io::ErrorKind::InvalidData)),
+            log::Level::Warn
+        );
+    }
+
+    /// RUST-Z7: a settings file can be inaccessible even to a metadata
+    /// lookup while the hooks directory remains writable.
+    #[cfg(unix)]
+    #[test]
+    fn remote_control_keeps_script_until_symlinked_settings_are_accessible() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let home = TestHome::new();
+        let dir = home.path().join("dotfiles");
+        fs::create_dir(&dir).unwrap();
+        let script = claude_remote_control_script_path();
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        let target = dir.join("settings.json");
+        let settings = claude_settings_path().with_file_name("settings.local.json");
+        let hooks = json!({"hooks": {"Stop": [{"hooks": [
+            {"command": claude_remote_control_hook_command("--stop")}
+        ]}]}});
+        fs::write(&target, hooks.to_string()).unwrap();
+        symlink(&target, &settings).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        if settings.try_exists().is_ok() {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("skipping: permissions are not enforced");
+            return;
+        }
+        let result =
+            super::remove_guard_hook_entries(&settings, "headroom-remote-control", false, None);
+        for _ in 0..2 {
+            remove_claude_remote_control_command().unwrap();
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(script.exists());
+        assert!(is_permission_denied(&result.unwrap_err()));
+        assert_eq!(read_settings_json(&settings), hooks);
+        remove_claude_remote_control_command().unwrap();
+        assert!(!script.exists());
+        assert!(settings.is_symlink());
+        assert_eq!(read_settings_json(&target), json!({}));
+    }
+
+    #[test]
     fn remove_guard_hook_entries_strips_stale_interpreter_and_argv_forms() {
         // Regression: an entry written by another build (different interpreter) or
         // normalized by Codex into argv-array form under an unregistered event must
@@ -23492,6 +23694,70 @@ sys.exit(3)
     }
 
     #[test]
+    #[cfg(unix)] // ensure_mcp_configured also edits dirs::home_dir(), redirected by HOME here
+    #[serial_test::serial]
+    fn configured_mcp_refreshes_both_managed_toml_envs_without_reinstalling() {
+        let home = TestHome::new();
+        let runtime = crate::tool_manager::ManagedRuntime::bootstrap_root(home.path());
+        runtime.ensure_layout().unwrap();
+        fs::write(
+            runtime.tools_dir.join("headroom.json"),
+            r#"{"mcp":{"configured":true,"installMethod":"claude_connector_off"}}"#,
+        )
+        .unwrap();
+        let manager = crate::tool_manager::ToolManager::new(runtime);
+        let paths = [
+            super::codex_config_toml_path(),
+            super::grok_config_toml_path(),
+        ];
+        let entry = format!(
+            "[mcp_servers.headroom]\ncommand = {}\nargs = ['mcp', 'serve'] # keep\n\
+             [mcp_servers.headroom.env]\nHEADROOM_PROXY_URL = 'http://127.0.0.1:6767'\n",
+            super::toml_basic_string(&manager.headroom_entrypoint().to_string_lossy())
+        );
+        for path in &paths {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, &entry).unwrap();
+        }
+        manager.ensure_mcp_configured().unwrap();
+        for path in &paths {
+            let after = fs::read_to_string(path).unwrap();
+            assert!(after.contains(r#"OPENBLAS_NUM_THREADS = "1""#), "{after}");
+            assert!(after.contains("args = ['mcp', 'serve'] # keep"));
+            assert!(after.contains("HEADROOM_PROXY_URL = 'http://127.0.0.1:6767'"));
+        }
+        let other = "[mcp_servers.headroom]\ncommand = 'custom'\n[mcp_servers.headroom.env]\n";
+        fs::write(&paths[0], other).unwrap();
+        let pinned = fs::read(&paths[1]).unwrap();
+        manager.ensure_mcp_configured().unwrap();
+        assert_eq!(fs::read_to_string(&paths[0]).unwrap(), other);
+        assert_eq!(fs::read(&paths[1]).unwrap(), pinned);
+    }
+
+    #[test]
+    fn mcp_env_pins_stop_at_a_commented_table_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        fs::write(
+            &config,
+            "[mcp_servers.headroom]\ncommand = 'headroom'\n\
+             [mcp_servers.headroom.env]\nOPENBLAS_NUM_THREADS = '8'\n\
+             [mcp_servers.analysis.env] # user's server\nOPENBLAS_NUM_THREADS = '4'\n",
+        )
+        .unwrap();
+        super::pin_toml_mcp_command(&config, Path::new("/bin/headroom")).unwrap();
+        let after = fs::read_to_string(&config).unwrap();
+        let parsed: toml::Value = toml::from_str(&after).unwrap();
+        for (name, threads) in [("headroom", "1"), ("analysis", "4")] {
+            assert_eq!(
+                parsed["mcp_servers"][name]["env"]["OPENBLAS_NUM_THREADS"].as_str(),
+                Some(threads),
+                "{after}"
+            );
+        }
+    }
+
+    #[test]
     #[serial_test::serial]
     fn pin_codex_mcp_command_rewrites_only_headroom_table() {
         let home = TestHome::new();
@@ -24148,6 +24414,16 @@ sys.exit(3)
     fn protecting_mcp_tables_waits_for_an_apply_in_flight() {
         let _home = TestHome::new();
         assert_waits_for_setup_writes(super::protect_foreign_mcp_tables);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn pinning_mcp_env_waits_for_an_apply_in_flight() {
+        let _home = TestHome::new();
+        assert_waits_for_setup_writes(|| super::refresh_toml_mcp_env(Path::new("headroom")));
+        assert_waits_for_setup_writes(|| {
+            pin_codex_mcp_command(Path::new("headroom")).unwrap();
+        });
     }
 
     /// Regression: the Learn backend took the first `codex` that merely

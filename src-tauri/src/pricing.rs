@@ -183,6 +183,19 @@ fn is_transient_transport_error(err: &reqwest::Error) -> bool {
     err.is_connect() || err.is_timeout() || err.is_request()
 }
 
+/// A `.text()` failure is always the body cut mid-stream (a reset or early
+/// close after the headers): no decompression feature is enabled, so nothing
+/// else can fail there. reqwest wraps it as "error decoding response body",
+/// which `is_transient_transport_error` does not match and whose Display hides
+/// the cause, so it filed network drops at Error (RUST-Z6). Payload problems
+/// are reported by the serde parse that follows, never here.
+fn log_body_read_failure(what: &str, err: &reqwest::Error) {
+    log::info!(
+        "{what}: body cut mid-stream: {}",
+        transport_cause_chain(err)
+    );
+}
+
 /// Describe a round trip that never produced a response.
 ///
 /// reqwest's `Display` is only "error sending request for url (https://...)":
@@ -273,7 +286,7 @@ fn transport_kind_slug(err: &reqwest::Error) -> &'static str {
 /// apart from a captive portal. Carried as an extra, never a tag or
 /// fingerprint component, so grouping is unaffected. Bounded because a chain
 /// is attacker-agnostic but not length-bounded.
-pub(crate) fn transport_cause_chain(err: &reqwest::Error) -> String {
+pub(crate) fn transport_cause_chain(err: &(dyn std::error::Error + 'static)) -> String {
     let mut parts = vec![err.to_string()];
     let mut source = std::error::Error::source(err);
     while let Some(cause) = source {
@@ -1138,9 +1151,8 @@ enum RemoteAccountSyncError {
     Other(#[allow(dead_code)] String),
     /// A local content filter dropped the connection (`is_local_filter_drop`).
     FilterBlocked(#[allow(dead_code)] String),
-    /// The request never reached headroom-web: the send failed (TLS
-    /// interception, a timeout, a reset). grace/start uses the same client, so
-    /// a network that never reaches us is the server-silent alarm's case.
+    /// The network failed during send or while reading the response. Neither
+    /// failure tells us whether the Bearer channel is working.
     Transport(#[allow(dead_code)] String),
     /// A proxy or firewall answered instead of headroom-web, carrying the
     /// user-facing text from `intermediary_failure`.
@@ -1702,10 +1714,18 @@ pub(crate) fn request_auth_code_with_base_url(
         return Err(msg);
     }
 
-    let body: RequestCodeResponse = response.json().map_err(|err| {
-        let msg = format!("Could not parse sign-in response: {err}");
-        sentry::capture_message(&msg, sentry::Level::Error);
-        msg
+    // A cut body is a transport failure even though reqwest calls it a
+    // decode error. Don't resend the code or report a schema failure.
+    let raw = response.bytes().map_err(|err| {
+        log_body_read_failure("sign-in response", &err);
+        "Could not finish reading the sign-in response. Check your connection and try again."
+            .to_string()
+    })?;
+    let body: RequestCodeResponse = serde_json::from_slice(&raw).map_err(|_| {
+        // A serde error can quote account data. Keep the report generic.
+        let msg = "Could not parse sign-in response: error decoding response body";
+        sentry::capture_message(msg, sentry::Level::Error);
+        msg.to_string()
     })?;
 
     Ok(HeadroomAuthCodeRequest {
@@ -1935,11 +1955,8 @@ pub(crate) fn activate_account_with_retry_backoff(
     // (Sentry RUST-58). Splitting them makes the serde error name the field
     // and lets us see the raw body when the server didn't send JSON at all.
     let raw = response.text().map_err(|err| {
-        let msg = format!("Could not read Headroom activation response: {err}");
-        if !is_transient_transport_error(&err) {
-            sentry::capture_message(&msg, sentry::Level::Error);
-        }
-        msg
+        log_body_read_failure("activation response", &err);
+        format!("Could not read Headroom activation response: {err}")
     })?;
     let body: RemoteAccountEnvelope = serde_json::from_str(&raw).map_err(|err| {
         let msg = format!("Could not parse Headroom activation response: {err}");
@@ -3570,12 +3587,7 @@ fn fetch_oauth_profile(token: &str) -> Result<ClaudeOauthProfile, ProfileFetchEr
     // user has to report, while a schema change from Anthropic is exactly the
     // thing we want to see.
     let raw = response.text().map_err(|err| {
-        if !is_transient_transport_error(&err) {
-            sentry::capture_message(
-                &format!("Could not read Claude OAuth profile: {err}"),
-                sentry::Level::Error,
-            );
-        }
+        log_body_read_failure("Claude OAuth profile", &err);
         ProfileFetchError {
             message: "Couldn't finish reading your Claude plan from Anthropic. We'll try again \
                       shortly."
@@ -4525,16 +4537,13 @@ fn fetch_remote_account_with_base_url(
         )));
     }
 
-    response.json::<RemoteAccountEnvelope>().map_err(|err| {
-        // reqwest's text alone is "error decoding response body" for both a
-        // payload this build cannot parse and the client timeout firing
-        // mid-body, which blocking reqwest reports as a decode error (RUST-8Z).
-        let text = format!("decode: {}", transport_cause_chain(&err));
-        if err.is_timeout() || err.is_body() {
-            RemoteAccountSyncError::Transport(text)
-        } else {
-            RemoteAccountSyncError::Other(text)
-        }
+    // reqwest wraps an early EOF as Decode, so is_body() misses it. Only a
+    // complete payload can count toward the auth-silent alarm (RUST-8Z).
+    let raw = response.bytes().map_err(|err| {
+        RemoteAccountSyncError::Transport(format!("read: {}", transport_cause_chain(&err)))
+    })?;
+    serde_json::from_slice(&raw).map_err(|err| {
+        RemoteAccountSyncError::Other(format!("decode: {}", transport_cause_chain(&err)))
     })
 }
 
@@ -7610,6 +7619,24 @@ mod tests {
         assert!(err.reached_headroom(), "{err:?}");
     }
 
+    #[test]
+    fn account_sync_cut_body_does_not_trigger_the_auth_silent_alarm() {
+        let (port, server) = spawn_cut_response_server();
+        let err = super::fetch_remote_account_with_base_url(
+            "secret-token",
+            &IdentityPayload::default(),
+            &format!("http://127.0.0.1:{port}"),
+        )
+        .expect_err("the account response was cut");
+        server.join().unwrap();
+        assert!(!err.reached_headroom(), "{err:?}");
+        let RemoteAccountSyncError::Transport(detail) = err else {
+            panic!("expected a transport error, got {err:?}");
+        };
+        assert!(detail.contains(" <- "), "cause dropped: {detail}");
+        assert!(!detail.contains("secret-token"));
+    }
+
     /// RUST-8Z: an account payload this build cannot parse says why.
     #[test]
     fn account_sync_decode_failure_names_its_cause() {
@@ -9017,5 +9044,117 @@ mod tests {
         assert!(status.gate_reason.is_none());
         // The banner still shows: the mismatch itself is real and upgradeable.
         assert!(status.tier_mismatch.is_some_and(|m| m.clamped));
+    }
+
+    fn spawn_cut_response_server() -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            // Drain the entire POST so closing the socket doesn't reset it
+            // before the client receives the response headers.
+            let mut stream = BufReader::new(stream);
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(stream.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = value.trim().parse().unwrap();
+                }
+            }
+            stream.read_exact(&mut vec![0; len]).unwrap();
+            stream
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                      Content-Length: 100\r\n\r\n{\"account\"",
+                )
+                .unwrap();
+        });
+        (port, server)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn cut_auth_responses_do_not_report_schema_errors() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<sentry::Level>>);
+        impl sentry::Transport for Recorder {
+            fn send_envelope(&self, envelope: sentry::Envelope) {
+                if let Some(event) = envelope.event() {
+                    self.0.lock().unwrap().push(event.level);
+                }
+            }
+        }
+        let recorder = Arc::new(Recorder::default());
+        let client = sentry::Client::from(sentry::ClientOptions {
+            dsn: Some("https://public@sentry.invalid/1".parse().unwrap()),
+            transport: Some(Arc::new(recorder.clone())),
+            ..Default::default()
+        });
+        let hub = Arc::new(sentry::Hub::new(
+            Some(Arc::new(client)),
+            Arc::new(Default::default()),
+        ));
+        let _env = AuthedTestEnv::new("session-xyz");
+        let (state, dir) = temp_app_state();
+        sentry::Hub::run(hub, || {
+            let (port, server) = spawn_cut_response_server();
+            let err = super::activate_account_with_base_url(
+                &state,
+                0,
+                &format!("http://127.0.0.1:{port}"),
+            )
+            .unwrap_err();
+            server.join().unwrap();
+            assert!(err.contains("Could not read"), "{err}");
+            assert!(recorder.0.lock().unwrap().is_empty());
+
+            let request_code = |port| {
+                super::request_auth_code_with_base_url(
+                    &state,
+                    "user@example.com",
+                    &format!("http://127.0.0.1:{port}"),
+                    std::time::Duration::ZERO,
+                )
+                .unwrap_err()
+            };
+            let (port, server) = spawn_cut_response_server();
+            let err = request_code(port);
+            server.join().unwrap();
+            assert!(recorder.0.lock().unwrap().is_empty(), "{err}");
+            assert!(err.contains("connection"), "{err}");
+
+            // The same status with a complete but incompatible payload must
+            // still report. This also proves the transport is recording.
+            let (port, server) =
+                spawn_canned_response_server(serde_json::json!({}), "HTTP/1.1 200 OK");
+            let err = request_code(port);
+            server.join().unwrap();
+            assert!(err.contains("Could not parse"), "{err}");
+            assert_eq!(*recorder.0.lock().unwrap(), [sentry::Level::Error]);
+        });
+        drop_state(dir);
+    }
+
+    /// RUST-Z6: a body cut after the headers fails as a decode error that
+    /// the transient-transport check misses.
+    #[test]
+    fn a_body_cut_mid_stream_is_a_decode_error_the_transient_check_misses() {
+        let (port, server) = spawn_cut_response_server();
+        let response = super::http_client()
+            .unwrap()
+            .get(format!("http://127.0.0.1:{port}/api/oauth/profile"))
+            .send()
+            .expect("headers arrive");
+        server.join().unwrap();
+        let err = response.text().expect_err("the body was cut");
+        assert!(err.is_decode(), "{err:?}");
+        assert!(!super::is_transient_transport_error(&err), "{err:?}");
     }
 }
