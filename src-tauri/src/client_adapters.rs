@@ -9837,8 +9837,16 @@ fn remove_claude_remote_control_command() -> Result<()> {
             Some(&["Stop", "UserPromptSubmit"]),
         ) {
             // `{err:#}`: the bare top context read only "reading
-            // ~/.claude/settings.json" and hid why (RUST-W9).
-            log::warn!("removing the Remote Control hooks failed: {err:#}");
+            // ~/.claude/settings.json" and hid why (RUST-W9). A settings file
+            // the OS will not let us read (RUST-Z7, Windows access denied) is
+            // no change of ours to fix, and the file stays untouched: local
+            // log only.
+            let level = if is_permission_denied(&err) {
+                log::Level::Info
+            } else {
+                log::Level::Warn
+            };
+            log::log!(level, "removing the Remote Control hooks failed: {err:#}");
             hooks_removed = false;
         }
     }
@@ -19480,6 +19488,22 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDe
             after_str.contains("echo mine"),
             "user-authored hook preserved, got:\n{after:#}"
         );
+    }
+
+    /// RUST-Z7: a settings file the OS will not let us read must fail as a
+    /// permission denial, which the Remote Control removal logs locally.
+    #[cfg(unix)]
+    #[test]
+    fn remove_guard_hook_entries_on_an_unreadable_file_is_a_permission_denial() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = TestHome::new();
+        let path = home.path().join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err =
+            super::remove_guard_hook_entries(&path, "/x/headroom-remote-control", false, None)
+                .expect_err("unreadable");
+        assert!(is_permission_denied(&err), "{err:#}");
     }
 
     #[test]
