@@ -3356,10 +3356,31 @@ fn write_setup_state(state: &ClientSetupState) -> Result<()> {
     atomic_write(&path, &payload)
 }
 
+struct HeldWrite {
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+    unregistered_scripts: Vec<PathBuf>,
+}
+
 thread_local! {
-    /// The file a `coalesce_writes` scope holds back, and its pending contents.
-    static HELD_WRITE: std::cell::RefCell<Option<(PathBuf, Option<Vec<u8>>)>> =
+    static HELD_WRITE: std::cell::RefCell<Option<HeldWrite>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// A hook removed from the held copy is still registered on disk until
+/// the final rename succeeds. A failed flush must leave its script runnable.
+fn remove_unregistered_script(path: &Path) {
+    let queued = HELD_WRITE.with(|held| {
+        if let Some(write) = held.borrow_mut().as_mut() {
+            write.unregistered_scripts.push(path.to_owned());
+            true
+        } else {
+            false
+        }
+    });
+    if !queued {
+        remove_owned_script(path);
+    }
 }
 
 /// Run `f` with every `atomic_write` of `path` held in memory, then write it
@@ -3381,14 +3402,27 @@ fn coalesce_writes<T>(path: PathBuf, f: impl FnOnce() -> Result<T>) -> Result<T>
     if HELD_WRITE.with(|held| held.borrow().is_some()) {
         return f();
     }
-    HELD_WRITE.with(|held| *held.borrow_mut() = Some((path.clone(), None)));
+    HELD_WRITE.with(|held| {
+        *held.borrow_mut() = Some(HeldWrite {
+            path: path.clone(),
+            bytes: None,
+            unregistered_scripts: Vec::new(),
+        });
+    });
     let release = Release;
     let result = f();
     let pending = HELD_WRITE
         .with(|held| held.borrow_mut().take())
-        .and_then(|(_, bytes)| bytes);
+        .expect("coalesced write still held");
     drop(release);
-    let flushed = pending.map_or(Ok(()), |bytes| atomic_write(&path, &bytes));
+    let flushed = pending
+        .bytes
+        .map_or(Ok(()), |bytes| atomic_write(&path, &bytes));
+    if flushed.is_ok() {
+        for script in pending.unregistered_scripts {
+            remove_owned_script(&script);
+        }
+    }
     match (result, flushed) {
         (Ok(value), flushed) => flushed.map(|()| value),
         (Err(err), flushed) => {
@@ -3405,7 +3439,7 @@ fn coalesce_writes<T>(path: PathBuf, f: impl FnOnce() -> Result<T>) -> Result<T>
 
 fn held_bytes(path: &Path) -> Option<Vec<u8>> {
     HELD_WRITE.with(|held| match held.borrow().as_ref() {
-        Some((held_path, bytes)) if held_path == path => bytes.clone(),
+        Some(write) if write.path == path => write.bytes.clone(),
         _ => None,
     })
 }
@@ -3433,8 +3467,8 @@ fn held_or_exists(path: &Path) -> bool {
 /// user's shell or client startup.
 pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
     let held = HELD_WRITE.with(|held| match held.borrow_mut().as_mut() {
-        Some((held_path, bytes)) if held_path == path => {
-            *bytes = Some(contents.to_vec());
+        Some(write) if write.path == path => {
+            write.bytes = Some(contents.to_vec());
             true
         }
         _ => false,
@@ -9862,7 +9896,7 @@ fn remove_claude_remote_control_command() -> Result<()> {
         }
     }
     if hooks_removed && script.exists() {
-        remove_owned_script(&script);
+        remove_unregistered_script(&script);
     }
     for command in [
         claude_remote_control_command_path(),
@@ -19499,6 +19533,42 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDe
             after_str.contains("echo mine"),
             "user-authored hook preserved, got:\n{after:#}"
         );
+    }
+
+    #[test]
+    fn remote_control_script_survives_a_failed_settings_flush() {
+        let _home = TestHome::new();
+        let settings = super::claude_settings_path();
+        let saved = settings.with_extension("saved");
+        let script = super::claude_remote_control_script_path();
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        let hooks = json!({"hooks": {"Stop": [{"hooks": [
+            {"command": script.display().to_string()}
+        ]}]}});
+        fs::write(&settings, hooks.to_string()).unwrap();
+        let result = super::coalesce_writes(settings.clone(), || {
+            super::remove_claude_remote_control_command()?;
+            assert_eq!(super::read_held_or_disk(&settings)?, "{}");
+            // Block the final rename after the removal and backup succeeded.
+            fs::rename(&settings, &saved)?;
+            fs::create_dir(&settings)?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        fs::remove_dir(&settings).unwrap();
+        fs::rename(&saved, &settings).unwrap();
+        assert_eq!(read_settings_json(&settings), hooks);
+        assert!(script.exists(), "on-disk hook lost its executable");
+
+        super::coalesce_writes(settings.clone(), || {
+            super::remove_claude_remote_control_command()?;
+            assert!(script.exists(), "script removed before the flush");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(read_settings_json(&settings), json!({}));
+        assert!(!script.exists());
     }
 
     #[test]
