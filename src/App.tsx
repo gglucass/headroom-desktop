@@ -217,6 +217,7 @@ import {
   loadDashboard,
   runtimeStatusPollMs,
   serializeState,
+  createLearnReader,
   useAppliedPatternsForProjects,
   useWindowFocused,
   whenWindowVisible,
@@ -1906,6 +1907,7 @@ export default function App() {
   const [rtkActivityLines, setRtkActivityLines] = useState<string[]>([]);
   const rtkActivityRef = useRef<HTMLPreElement | null>(null);
   const [claudeProjects, setClaudeProjects] = useState<ClaudeCodeProject[]>([]);
+  const projectReader = useRef(createLearnReader<ClaudeCodeProject[]>());
   const [claudeProjectsBusy, setClaudeProjectsBusy] = useState(false);
   const [claudeProjectsError, setClaudeProjectsError] = useState<string | null>(null);
   const [showAllClaudeProjects, setShowAllClaudeProjects] = useState(false);
@@ -3385,12 +3387,13 @@ export default function App() {
     }
 
     let active = true;
+    const readStatus = createLearnReader<HeadroomLearnStatus>();
     const refreshLearnStatus = () => {
-      void invoke<HeadroomLearnStatus>("get_headroom_learn_status", {
+      void readStatus(() => invoke<HeadroomLearnStatus>("get_headroom_learn_status", {
         projectPath: selectedClaudeProjectPath
-      })
+      }))
         .then((status) => {
-          if (active) {
+          if (active && status) {
             setHeadroomLearnStatus(status);
           }
         })
@@ -3405,9 +3408,10 @@ export default function App() {
         });
       // A scan run from a terminal shows up here. Not refreshClaudeProjects:
       // its busy flag would disable every Scan button on each tick.
-      void invoke<ClaudeCodeProject[]>("get_claude_code_projects")
+      void projectReader.current(() => invoke<ClaudeCodeProject[]>("get_claude_code_projects"))
         .then((projects) => {
-          if (active) {
+          if (active && projects) {
+            setClaudeProjectsError(null);
             applyClaudeProjectsIfChanged(projects);
           }
         })
@@ -4250,8 +4254,11 @@ export default function App() {
     setClaudeProjectsBusy(true);
     try {
       setClaudeProjectsError(null);
-      const projects = await invoke<ClaudeCodeProject[]>("get_claude_code_projects");
-      applyClaudeProjectsIfChanged(projects);
+      const projects = await projectReader.current(
+        () => invoke<ClaudeCodeProject[]>("get_claude_code_projects"),
+        true
+      );
+      if (projects) applyClaudeProjectsIfChanged(projects);
     } catch (error) {
       setClaudeProjectsError(
         describeInvokeError(error, "Could not load Claude Code projects.")

@@ -171,6 +171,26 @@ export function homeDashboardPoll(
   return focused ? async () => poll() : null;
 }
 
+// Slow project volumes can take longer than a Learn poll interval. Skip
+// overlapping ticks, but let an explicit refresh after a scan supersede a
+// read that started before the files changed.
+export function createLearnReader<T>() {
+  let pending: Promise<T> | undefined;
+  return async (read: () => Promise<T>, force = false): Promise<T | undefined> => {
+    if (pending && !force) return;
+    const request = read();
+    pending = request;
+    try {
+      const result = await request;
+      if (pending === request) return result;
+    } catch (error) {
+      if (pending === request) throw error;
+    } finally {
+      if (pending === request) pending = undefined;
+    }
+  };
+}
+
 // Batch one IPC across all Learn panels. A terminal scan changes the project's
 // timestamp without changing its path or the app's own completion signal.
 export function useAppliedPatternsForProjects(

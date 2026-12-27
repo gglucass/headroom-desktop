@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   activityDotVisible,
   activityFeedSignature,
+  createLearnReader,
   homeDashboardPoll,
   launcherVerifyGate,
   launcherVerifyTickDue,
@@ -55,6 +56,26 @@ describe("loadDashboard", () => {
 
     await expect(loadDashboard()).rejects.toBe("JoinError: task panicked");
     expect(invokeMock).toHaveBeenCalledWith("get_dashboard_state");
+  });
+});
+
+describe("createLearnReader", () => {
+  it("skips busy ticks and discards a late result after an explicit refresh", async () => {
+    const read = createLearnReader<string>();
+    let finish!: (value: string) => void;
+    const slow = read(() => new Promise<string>((resolve) => { finish = resolve; }));
+    const tick = vi.fn(async () => "duplicate");
+    await read(tick);
+    expect(tick).not.toHaveBeenCalled();
+    expect(await read(async () => "new scan", true)).toBe("new scan");
+    finish("old scan");
+    expect(await slow).toBeUndefined();
+  });
+
+  it("allows the next tick to recover from a failed read", async () => {
+    const read = createLearnReader<string>();
+    await expect(read(async () => { throw new Error("offline"); })).rejects.toThrow("offline");
+    expect(await read(async () => "online")).toBe("online");
   });
 });
 
