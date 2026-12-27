@@ -3169,6 +3169,8 @@ pub struct RtkGainSummary {
 #[derive(Debug, Clone)]
 struct HeadroomLearnMetadata {
     learned_at: Option<String>,
+    /// The newest block a scan wrote, from the app or a terminal.
+    scanned_at: Option<DateTime<Utc>>,
     pattern_count: Option<usize>,
 }
 
@@ -4003,14 +4005,25 @@ impl ToolManager {
     }
 
     pub fn headroom_learn_last_run_at(&self, project_path: &str) -> Option<String> {
-        let path = self.headroom_learn_log_path(project_path);
-        if let Ok(modified) = std::fs::metadata(path).and_then(|meta| meta.modified()) {
-            let timestamp: DateTime<Utc> = modified.into();
-            return Some(timestamp.to_rfc3339());
-        }
+        let metadata = self.headroom_learn_metadata(project_path);
+        self.headroom_learn_last_run(project_path, metadata.as_ref())
+    }
 
-        self.headroom_learn_metadata(project_path)
-            .and_then(|metadata| metadata.learned_at)
+    /// The newer of the app's own run log and the block a scan wrote: a scan
+    /// run from a terminal leaves only the block.
+    fn headroom_learn_last_run(
+        &self,
+        project_path: &str,
+        metadata: Option<&HeadroomLearnMetadata>,
+    ) -> Option<String> {
+        let log_run = std::fs::metadata(self.headroom_learn_log_path(project_path))
+            .and_then(|meta| meta.modified())
+            .ok()
+            .map(DateTime::<Utc>::from);
+        log_run
+            .max(metadata.and_then(|m| m.scanned_at))
+            .map(|timestamp| timestamp.to_rfc3339())
+            .or_else(|| metadata.and_then(|m| m.learned_at.clone()))
     }
 
     /// Bundled metadata used to populate a `ClaudeCodeProject` row. Reads
@@ -4021,16 +4034,8 @@ impl ToolManager {
         project_path: &str,
     ) -> HeadroomLearnProjectSummary {
         let metadata = self.headroom_learn_metadata(project_path);
-        let log_last_run_at = std::fs::metadata(self.headroom_learn_log_path(project_path))
-            .and_then(|meta| meta.modified())
-            .ok()
-            .map(|m| {
-                let t: DateTime<Utc> = m.into();
-                t.to_rfc3339()
-            });
         HeadroomLearnProjectSummary {
-            last_run_at: log_last_run_at
-                .or_else(|| metadata.as_ref().and_then(|m| m.learned_at.clone())),
+            last_run_at: self.headroom_learn_last_run(project_path, metadata.as_ref()),
             has_persisted_learnings: metadata.is_some(),
             pattern_count: metadata.and_then(|m| m.pattern_count),
         }
@@ -5659,10 +5664,17 @@ impl ToolManager {
             .filter_map(|path| read_headroom_learn_metadata_from_path(&path))
             .collect::<Vec<_>>();
         candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.sort_key));
+        let scanned_at = candidates
+            .iter()
+            .filter_map(|candidate| candidate.metadata.scanned_at)
+            .max();
         candidates
             .into_iter()
             .next()
-            .map(|candidate| candidate.metadata)
+            .map(|candidate| HeadroomLearnMetadata {
+                scanned_at,
+                ..candidate.metadata
+            })
     }
 
     fn headroom_learn_memory_paths(&self, project_path: &str) -> Vec<PathBuf> {
@@ -14423,21 +14435,41 @@ fn read_headroom_learn_metadata_from_path(path: &Path) -> Option<HeadroomLearnMe
     let (start, end, _) = headroom_learn_block_bounds(&content)?;
     let block = &content[start..end];
     let pattern_count = count_headroom_learn_patterns(block);
-    let learned_at = parse_headroom_learn_timestamp(block);
     let modified_at = std::fs::metadata(path)
         .ok()
         .and_then(|meta| meta.modified().ok())
         .map(DateTime::<Utc>::from);
+    // The stamp is a bare UTC date, read as midnight. While the file's own time
+    // is still on that day it is the closer answer.
+    let learned_at = parse_headroom_learn_timestamp(block).map(|stamp| {
+        modified_at
+            .filter(|modified| modified.date_naive() == stamp.date_naive())
+            .unwrap_or(stamp)
+    });
 
     Some(HeadroomLearnMetadataCandidate {
         metadata: HeadroomLearnMetadata {
             learned_at: learned_at
                 .map(|timestamp| timestamp.to_rfc3339())
                 .or_else(|| modified_at.map(|timestamp| timestamp.to_rfc3339())),
+            scanned_at: learned_at.filter(|_| learn_block_written_by_scan(block)),
             pattern_count,
         },
         sort_key: learned_at.or(modified_at),
     })
+}
+
+/// Whether a scan, not the proxy's passive learning (`--learn`), wrote the
+/// block last. Both stamp it with today's date. The wheel's writer puts the
+/// current run's sections first, and passive learning titles all of its own
+/// "Learned: ...".
+/// shortcut: a passive write hides an earlier terminal scan in the same file,
+/// upgrade when the wheel records its scans.
+fn learn_block_written_by_scan(block: &str) -> bool {
+    block
+        .lines()
+        .find_map(|line| line.strip_prefix("### "))
+        .is_some_and(|title| !title.starts_with("Learned: "))
 }
 
 fn count_headroom_learn_patterns(block: &str) -> Option<usize> {
@@ -24886,6 +24918,83 @@ Always run the linter first.
         );
         assert_eq!(super::busiest_claude_project_cwd_in(&projects, 500), None);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn last_learn_run_counts_terminal_scans_but_not_passive_learning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = ToolManager::new(ManagedRuntime::bootstrap_root(dir.path()));
+        let project = dir.path().join("my-project");
+        fs::create_dir_all(&project).expect("create project");
+        let project_path = project.to_str().expect("utf-8 path").to_string();
+        let log = manager.headroom_learn_log_path(&project_path);
+        fs::create_dir_all(log.parent().expect("logs dir")).expect("create logs dir");
+
+        let at = |raw: &str| DateTime::parse_from_rfc3339(raw).expect("time").to_utc();
+        let write = |path: &std::path::Path, body: &str, time: &str| {
+            fs::write(path, body).expect("write file");
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|file| file.set_modified(at(time).into()))
+                .expect("set file time");
+        };
+        let block = |stamp: &str, first_section: &str| {
+            format!(
+                "<!-- headroom:learn:start -->\n## Headroom Learned Patterns\n\
+                 *Auto-generated by `headroom learn` on {stamp} - do not edit manually*\n\n\
+                 ### {first_section}\n- One\n\n### Large Files\n- Two\n\n\
+                 <!-- headroom:learn:end -->\n"
+            )
+        };
+        let last_run = || {
+            let last_run = manager.headroom_learn_last_run_at(&project_path);
+            assert_eq!(
+                manager
+                    .headroom_learn_project_summary(&project_path)
+                    .last_run_at,
+                last_run,
+                "the project list and the learn status must agree"
+            );
+            last_run.map(|raw| at(&raw))
+        };
+        let local = project.join("CLAUDE.local.md");
+        assert_eq!(last_run(), None);
+
+        // A terminal scan of a project the app never scanned.
+        write(
+            &local,
+            &block("2026-12-24", "Commands"),
+            "2026-12-24T17:05:00Z",
+        );
+        assert_eq!(last_run(), Some(at("2026-12-24T17:05:00Z")));
+
+        // The app's own scan from three days or a few hours earlier is older.
+        for app_scan in ["2026-12-21T09:00:00Z", "2026-12-24T09:00:00Z"] {
+            write(&log, "", app_scan);
+            assert_eq!(last_run(), Some(at("2026-12-24T17:05:00Z")));
+        }
+
+        // Editing the file on a later day is not a scan.
+        write(
+            &local,
+            &block("2026-12-24", "Commands"),
+            "2026-12-26T08:00:00Z",
+        );
+        write(&log, "", "2026-12-21T09:00:00Z");
+        assert_eq!(last_run(), Some(at("2026-12-24T00:00:00Z")));
+
+        // The app's own scan is the newer one.
+        write(&log, "", "2026-12-25T10:00:00Z");
+        assert_eq!(last_run(), Some(at("2026-12-25T10:00:00Z")));
+
+        // Passive learning stamps the block too, but nobody ran a scan.
+        write(
+            &local,
+            &block("2026-12-27", "Learned: environment"),
+            "2026-12-27T08:00:00Z",
+        );
+        assert_eq!(last_run(), Some(at("2026-12-25T10:00:00Z")));
     }
 
     #[test]

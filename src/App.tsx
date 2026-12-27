@@ -3405,6 +3405,17 @@ export default function App() {
             }));
           }
         });
+      // A scan run from a terminal shows up here. Not refreshClaudeProjects:
+      // its busy flag would disable every Scan button on each tick.
+      void invoke<ClaudeCodeProject[]>("get_claude_code_projects")
+        .then((projects) => {
+          if (active) {
+            applyClaudeProjectsIfChanged(projects);
+          }
+        })
+        .catch(() => {
+          // Keep the last list; opening the tab reports a real error.
+        });
     };
 
     refreshLearnStatus();
