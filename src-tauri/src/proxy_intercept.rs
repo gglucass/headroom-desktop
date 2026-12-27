@@ -2536,7 +2536,9 @@ async fn handle(
     // there, like Grok. They used to get 503-retry, which a watchdog give-up
     // (bypass for as long as the backend stays down) turned into an outage.
     if bypass.load(Ordering::Acquire) {
-        record_gated_bypass(&buf);
+        if !is_local_backend_path {
+            record_gated_bypass(&buf);
+        }
         forward_direct_to_anthropic(client, buf, &upstream_base).await;
         return;
     }
@@ -5694,8 +5696,12 @@ fn is_local_proxy_path(path: &str) -> bool {
         // second as bootstrap_completed, for every install, agent or not
         // (exactly the false positive 1abf148 fixed for /stats).
         "/stats-history",
+        "/stats-lifetime",
         "/transformations",
         "/dashboard",
+        // The dashboard loads its schema and posts Save/Apply outside
+        // /dashboard. Never send local configuration to a provider.
+        "/settings",
         "/debug",
         "/subscription-window",
         "/quota",
@@ -6438,6 +6444,38 @@ mod tests {
         let req =
             b"POST / HTTP/1.1\r\nHost: 127.0.0.1:6767\r\nOrigin: https://evil.example.com\r\n\r\n";
         assert!(!request_is_loopback_safe(req));
+    }
+
+    #[test]
+    fn dashboard_requests_stay_local_and_out_of_client_counts() {
+        for path in [
+            "/settings/schema",
+            "/settings",
+            "/settings/apply?test=1",
+            "/stats-lifetime",
+        ] {
+            assert!(is_local_proxy_path(path), "{path}");
+            let request = format!("POST {path} HTTP/1.1\r\nHost: localhost:6767\r\n\r\n");
+            assert!(!is_counted_request(
+                &parse_request_head(request.as_bytes()).unwrap()
+            ));
+        }
+        assert!(!is_local_proxy_path("/v1/settings"));
+        assert!(!is_local_proxy_path("/settings-other"));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn dashboard_apply_in_bypass_returns_local_503_without_metering_the_body() {
+        let (addr, task) = spawn_direct_intercept(true, false).await;
+        let before = super::gated_bypass_bytes();
+        let request = format!(
+            "POST /settings/apply HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        let response = send_to_intercept(addr, request.as_bytes()).await;
+        task.abort();
+        assert!(response.starts_with(b"HTTP/1.1 503"));
+        assert_eq!(super::gated_bypass_bytes(), before);
     }
 
     #[test]
