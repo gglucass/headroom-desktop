@@ -217,6 +217,7 @@ import {
   loadDashboard,
   runtimeStatusPollMs,
   serializeState,
+  useAppliedPatternsForProjects,
   useWindowFocused,
   whenWindowVisible,
   type TrayView
@@ -249,7 +250,6 @@ import type {
   HeadroomLearnStatus,
   HeadroomSubscriptionTier,
   ActivityFeedResponse,
-  AppliedPatterns,
   HourlySavingsPoint,
   OutputReduction,
   OutputWarmup,
@@ -1912,8 +1912,6 @@ export default function App() {
   const [selectedClaudeProjectPath, setSelectedClaudeProjectPath] = useState<string | null>(null);
   const [headroomLearnStatus, setHeadroomLearnStatus] =
     useState<HeadroomLearnStatus>(idleHeadroomLearnStatus);
-  const [optimizeAppliedByProject, setOptimizeAppliedByProject] =
-    useState<Record<string, AppliedPatterns> | null>(null);
   const [optimizeAppliedRefreshTick, setOptimizeAppliedRefreshTick] = useState(0);
   const previousHeadroomLearnRunningRef = useRef(false);
   const [headroomLearnBusy, setHeadroomLearnBusy] = useState(false);
@@ -3475,41 +3473,12 @@ export default function App() {
     headroomLearnStatus.success
   ]);
 
-  const claudeProjectPathsKey = claudeProjects
-    .map((project) => project.projectPath)
-    .sort()
-    .join("\t");
-  // Batched applied-patterns fetch: one IPC instead of one per OptimizePanel.
-  useEffect(() => {
-    if (activeView !== "optimization") {
-      return;
-    }
-    const paths = claudeProjectPathsKey === "" ? [] : claudeProjectPathsKey.split("\t");
-    if (paths.length === 0) {
-      setOptimizeAppliedByProject({});
-      return;
-    }
-    let active = true;
-    invoke<Record<string, AppliedPatterns>>("list_applied_patterns_for_projects", {
-      projectPaths: paths,
-    })
-      .then((result) => {
-        if (!active) return;
-        setOptimizeAppliedByProject(result);
-      })
-      .catch(() => {
-        if (!active) return;
-        setOptimizeAppliedByProject(null);
-      });
-    return () => {
-      active = false;
-    };
-  }, [
-    activeView,
-    claudeProjectPathsKey,
+  const optimizeAppliedByProject = useAppliedPatternsForProjects(
+    activeView === "optimization",
+    claudeProjects,
     headroomLearnStatus.finishedAt,
-    optimizeAppliedRefreshTick,
-  ]);
+    optimizeAppliedRefreshTick
+  );
 
   // Keep connectorPhase in sync with the connector enabled state from the backend.
   // Any supported connector (Claude Code, Codex, ...) being enabled counts as

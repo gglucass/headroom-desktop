@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
-import type { ActivityFeedResponse, DashboardState } from "./types";
+import type { ActivityFeedResponse, AppliedPatterns, ClaudeCodeProject, DashboardState } from "./types";
 
 /// All views the tray window can land on. Kept here (rather than in App.tsx)
 /// so helpers and tests can import the union without pulling in App.tsx's
@@ -169,4 +169,40 @@ export function homeDashboardPoll(
 ): (() => Promise<void>) | null {
   if (windowLabel === "launcher") return whenWindowVisible(poll);
   return focused ? async () => poll() : null;
+}
+
+// Batch one IPC across all Learn panels. A terminal scan changes the project's
+// timestamp without changing its path or the app's own completion signal.
+export function useAppliedPatternsForProjects(
+  enabled: boolean,
+  projects: Pick<ClaudeCodeProject, "projectPath" | "lastLearnRanAt">[],
+  finishedAt: string | null | undefined,
+  refreshTick: number
+) {
+  const [applied, setApplied] = useState<Record<string, AppliedPatterns> | null>(null);
+  const projectsKey = JSON.stringify(
+    projects.map((project) => [project.projectPath, project.lastLearnRanAt]).sort()
+  );
+  useEffect(() => {
+    if (!enabled) return;
+    const entries: [string, string | null][] = JSON.parse(projectsKey);
+    if (entries.length === 0) {
+      setApplied({});
+      return;
+    }
+    let active = true;
+    invoke<Record<string, AppliedPatterns>>("list_applied_patterns_for_projects", {
+      projectPaths: entries.map(([path]) => path)
+    })
+      .then((result) => {
+        if (active) setApplied(result);
+      })
+      .catch(() => {
+        if (active) setApplied(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [enabled, projectsKey, finishedAt, refreshTick]);
+  return applied;
 }

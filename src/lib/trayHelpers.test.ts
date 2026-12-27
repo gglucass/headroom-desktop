@@ -1,4 +1,4 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -9,6 +9,7 @@ import {
   launcherVerifyTickDue,
   loadDashboard,
   runtimeStatusPollMs,
+  useAppliedPatternsForProjects,
   useWindowFocused,
   whenWindowVisible
 } from "./trayHelpers";
@@ -54,6 +55,30 @@ describe("loadDashboard", () => {
 
     await expect(loadDashboard()).rejects.toBe("JoinError: task panicked");
     expect(invokeMock).toHaveBeenCalledWith("get_dashboard_state");
+  });
+});
+
+describe("useAppliedPatternsForProjects", () => {
+  it("reloads patterns when a terminal scan changes only the project timestamp", async () => {
+    const empty = { claudeMd: [], memoryMd: [] };
+    const scanned = { ...empty, claudeMd: [{ title: "Commands", bullets: ["Run tests"] }] };
+    invokeMock.mockReset()
+      .mockResolvedValueOnce({ "/project": empty })
+      .mockResolvedValueOnce({ "/project": scanned });
+    const initialProps: { lastLearnRanAt: string | null } = { lastLearnRanAt: null };
+    const { result, rerender } = renderHook(
+      ({ lastLearnRanAt }) =>
+        useAppliedPatternsForProjects(true, [{ projectPath: "/project", lastLearnRanAt }], null, 0),
+      { initialProps }
+    );
+    await waitFor(() => expect(result.current?.["/project"]).toEqual(empty));
+    rerender({ lastLearnRanAt: null });
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    rerender({ lastLearnRanAt: "2026-12-24T17:05:00Z" });
+    await waitFor(() => expect(result.current?.["/project"]).toEqual(scanned));
+    expect(invokeMock).toHaveBeenLastCalledWith("list_applied_patterns_for_projects", {
+      projectPaths: ["/project"]
+    });
   });
 });
 
