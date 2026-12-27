@@ -3168,7 +3168,9 @@ pub struct RtkGainSummary {
 
 #[derive(Debug, Clone)]
 struct HeadroomLearnMetadata {
-    learned_at: Option<String>,
+    /// Older blocks without a scan stamp or section heading can only
+    /// supply a fallback when neither a log nor a dated scan exists.
+    fallback_run_at: Option<DateTime<Utc>>,
     /// The newest block a scan wrote, from the app or a terminal.
     scanned_at: Option<DateTime<Utc>>,
     pattern_count: Option<usize>,
@@ -4022,8 +4024,8 @@ impl ToolManager {
             .map(DateTime::<Utc>::from);
         log_run
             .max(metadata.and_then(|m| m.scanned_at))
+            .or_else(|| metadata.and_then(|m| m.fallback_run_at))
             .map(|timestamp| timestamp.to_rfc3339())
-            .or_else(|| metadata.and_then(|m| m.learned_at.clone()))
     }
 
     /// Bundled metadata used to populate a `ClaudeCodeProject` row. Reads
@@ -14447,29 +14449,22 @@ fn read_headroom_learn_metadata_from_path(path: &Path) -> Option<HeadroomLearnMe
             .unwrap_or(stamp)
     });
 
+    // Both writers stamp the block. The wheel puts the current run's
+    // sections first, so carried sections cannot date an earlier scan.
+    // A passive write can hide a terminal scan in the same file.
+    let first_section = block.lines().find_map(|line| line.strip_prefix("### "));
+    let passive = first_section.is_some_and(|title| title.starts_with("Learned: "));
+    let scanned_at = learned_at.filter(|_| first_section.is_some() && !passive);
     Some(HeadroomLearnMetadataCandidate {
         metadata: HeadroomLearnMetadata {
-            learned_at: learned_at
-                .map(|timestamp| timestamp.to_rfc3339())
-                .or_else(|| modified_at.map(|timestamp| timestamp.to_rfc3339())),
-            scanned_at: learned_at.filter(|_| learn_block_written_by_scan(block)),
+            fallback_run_at: learned_at
+                .or(modified_at)
+                .filter(|_| !passive && scanned_at.is_none()),
+            scanned_at,
             pattern_count,
         },
         sort_key: learned_at.or(modified_at),
     })
-}
-
-/// Whether a scan, not the proxy's passive learning (`--learn`), wrote the
-/// block last. Both stamp it with today's date. The wheel's writer puts the
-/// current run's sections first, and passive learning titles all of its own
-/// "Learned: ...".
-/// shortcut: a passive write hides an earlier terminal scan in the same file,
-/// upgrade when the wheel records its scans.
-fn learn_block_written_by_scan(block: &str) -> bool {
-    block
-        .lines()
-        .find_map(|line| line.strip_prefix("### "))
-        .is_some_and(|title| !title.starts_with("Learned: "))
 }
 
 fn count_headroom_learn_patterns(block: &str) -> Option<usize> {
@@ -24961,6 +24956,27 @@ Always run the linter first.
         let local = project.join("CLAUDE.local.md");
         assert_eq!(last_run(), None);
 
+        // A passive block alone carries a date but no evidence of a scan.
+        write(
+            &local,
+            &block("2026-12-27", "Learned: environment"),
+            "2026-12-27T08:00:00Z",
+        );
+        assert_eq!(last_run(), None);
+        assert!(
+            manager
+                .headroom_learn_project_summary(&project_path)
+                .has_persisted_learnings
+        );
+
+        // A newer passive block must not obscure a scan in another file.
+        write(
+            &project.join("CLAUDE.md"),
+            &block("2026-12-20", "Commands"),
+            "2026-12-20T10:00:00Z",
+        );
+        assert_eq!(last_run(), Some(at("2026-12-20T10:00:00Z")));
+
         // A terminal scan of a project the app never scanned.
         write(
             &local,
@@ -25016,7 +25032,7 @@ Always run the linter first.
         let metadata = read_headroom_learn_metadata_from_path(&memory).expect("metadata");
 
         assert_eq!(metadata.metadata.pattern_count, Some(2));
-        assert!(metadata.metadata.learned_at.is_some());
+        assert!(metadata.metadata.fallback_run_at.is_some());
         assert!(metadata.sort_key.is_some());
 
         let _ = fs::remove_dir_all(root);
