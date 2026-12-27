@@ -5071,15 +5071,10 @@ fn install_claude_code_cli_blocking() -> Result<(), String> {
 /// to trust the folder) or "none".
 #[tauri::command]
 async fn open_claude_code(
-    state: State<'_, AppState>,
+    app: AppHandle,
     prompt: Option<String>,
     vscode: bool,
 ) -> Result<&'static str, String> {
-    let projects = if vscode {
-        Vec::new()
-    } else {
-        state.list_claude_code_projects().unwrap_or_default()
-    };
     tauri::async_runtime::spawn_blocking(move || {
         let claude = claude_cli::detect_claude_cli().filter(|_| !vscode);
         // Without a CLI the extension is the only Claude Code there can be.
@@ -5091,6 +5086,10 @@ async fn open_claude_code(
         let Some(claude) = claude else {
             return Ok("none");
         };
+        let projects = app
+            .state::<AppState>()
+            .list_claude_code_projects()
+            .unwrap_or_default();
         let claude_json = std::fs::read_to_string(client_adapters::home_dir().join(".claude.json"))
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
@@ -5298,12 +5297,14 @@ async fn get_tool_logs(
 }
 
 #[tauri::command]
-async fn get_claude_code_projects(
-    state: State<'_, AppState>,
-) -> Result<Vec<ClaudeCodeProject>, String> {
-    state
-        .list_claude_code_projects()
-        .map_err(|err| err.to_string())
+async fn get_claude_code_projects(app: AppHandle) -> Result<Vec<ClaudeCodeProject>, String> {
+    // Even a warm list checks the learned blocks on each project's volume.
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().list_claude_code_projects()
+    })
+    .await
+    .map_err(|err| err.to_string())?
+    .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -5607,11 +5608,16 @@ async fn submit_headroom_cancellation_intent(
 }
 
 #[tauri::command]
-fn get_headroom_learn_status(
-    state: State<'_, AppState>,
+async fn get_headroom_learn_status(
+    app: AppHandle,
     project_path: Option<String>,
-) -> HeadroomLearnStatus {
-    state.headroom_learn_status(project_path.as_deref())
+) -> Result<HeadroomLearnStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>()
+            .headroom_learn_status(project_path.as_deref())
+    })
+    .await
+    .map_err(|err| err.to_string())
 }
 
 /// On the blocking pool: a cold cache smoke-tests each CLI and falls back to a
@@ -6152,19 +6158,25 @@ async fn delete_live_learning(state: State<'_, AppState>, memory_id: String) -> 
 async fn list_applied_patterns(
     project_path: String,
 ) -> Result<crate::models::AppliedPatterns, String> {
-    Ok(read_applied_patterns_for_project(&project_path))
+    tauri::async_runtime::spawn_blocking(move || read_applied_patterns_for_project(&project_path))
+        .await
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
 async fn list_applied_patterns_for_projects(
     project_paths: Vec<String>,
 ) -> Result<std::collections::HashMap<String, crate::models::AppliedPatterns>, String> {
-    let mut out = std::collections::HashMap::with_capacity(project_paths.len());
-    for p in project_paths {
-        let patterns = read_applied_patterns_for_project(&p);
-        out.insert(p, patterns);
-    }
-    Ok(out)
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = std::collections::HashMap::with_capacity(project_paths.len());
+        for p in project_paths {
+            let patterns = read_applied_patterns_for_project(&p);
+            out.insert(p, patterns);
+        }
+        out
+    })
+    .await
+    .map_err(|err| err.to_string())
 }
 
 fn read_applied_patterns_for_project(project_path: &str) -> crate::models::AppliedPatterns {
@@ -17198,6 +17210,31 @@ Some unrelated content.
             body.contains("spawn_blocking(") && detached < gates,
             "the fetch belongs on the blocking pool and the gate on its own thread: {body}"
         );
+    }
+
+    #[test]
+    fn learn_project_reads_run_on_the_blocking_pool() {
+        let source = include_str!("lib.rs").replace('\r', "");
+        for (command, read) in [
+            ("get_headroom_learn_status", ".headroom_learn_status("),
+            ("get_claude_code_projects", ".list_claude_code_projects("),
+            ("open_claude_code", ".list_claude_code_projects("),
+            (
+                "list_applied_patterns",
+                "read_applied_patterns_for_project(",
+            ),
+            (
+                "list_applied_patterns_for_projects",
+                "read_applied_patterns_for_project(",
+            ),
+        ] {
+            let (attr, body) = tauri_command_source(&source, command);
+            let before_read = body.split_once(read).expect("project read").0;
+            assert!(
+                attr.trim_end().ends_with("async") && before_read.contains("spawn_blocking("),
+                "{command} must move project I/O off the UI and async workers: {body}"
+            );
+        }
     }
 
     /// A forced Re-check runs the CLI smoke tests and a `$SHELL -ilc` probe
