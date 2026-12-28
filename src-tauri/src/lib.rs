@@ -10123,6 +10123,28 @@ fn learn_agent_api_unreachable_hint(agent: LearnAgent) -> String {
     )
 }
 
+/// The agent CLI was still working when the analyzer's wall clock ran out:
+/// codex (RUST-ZB), codex through its Windows shim (RUST-TM) and claude
+/// (RUST-Z4) each word it differently. Still reported, since the cap is ours.
+fn learn_failure_is_agent_timeout(text: &str) -> bool {
+    text.contains("did not respond within ")
+        || text.contains("s hard cap.")
+        || (text.contains("Command '") && text.contains("' timed out after "))
+}
+
+/// The user-facing remedy for [`learn_failure_is_agent_timeout`]. Upstream's
+/// own advice is to raise a variable `execute_headroom_learn_run` sets itself.
+fn learn_agent_timeout_hint(agent: LearnAgent) -> String {
+    let cli = match agent {
+        LearnAgent::Codex => "Codex",
+        _ => "Claude Code",
+    };
+    format!(
+        "{cli} was still working on the analysis after 15 minutes, so headroom learn stopped it. \
+         Start the scan again. If it keeps happening, pick a faster model in {cli} first."
+    )
+}
+
 /// The analysis model answered with something that is not the JSON document
 /// the analyzer asked it for, so upstream's `json.loads` rejected it and
 /// `headroom learn` exited 1 (RUST-B7).
@@ -10980,6 +11002,8 @@ fn execute_headroom_learn_run(
                     learn_agent_unparseable_output_hint(analysis_agent)
                 } else if agent_cli_outdated {
                     learn_agent_cli_outdated_hint(analysis_agent)
+                } else if learn_failure_is_agent_timeout(diagnosis) {
+                    learn_agent_timeout_hint(analysis_agent)
                 } else {
                     format!(
                         "headroom learn exited with {}.\n{}",
@@ -18796,6 +18820,23 @@ Some unrelated content.
             &format!("{done}{banner}"),
             ""
         ));
+    }
+
+    #[test]
+    fn learn_failure_is_agent_timeout_matches_each_cli_wording() {
+        for stderr in [
+            // RUST-ZB, RUST-Z4 and RUST-TM, shortened.
+            "Analysis failed: `codex exec --skip-git-repo-check` did not respond within 900s. Check network connectivity",
+            "Analysis failed: `claude -p --verbose` exceeded the 900s hard cap. Raise HEADROOM_LEARN_CLI_TIMEOUT_SECS",
+            "Analysis failed: Command '['codex.CMD', 'exec']' timed out after 900 seconds",
+        ] {
+            assert!(super::learn_failure_is_agent_timeout(stderr), "{stderr}");
+        }
+        // The idle watchdog has its own, connection-shaped remedy.
+        assert!(!super::learn_failure_is_agent_timeout(
+            "Analysis failed: `claude -p` produced no output for 180s. Check network connectivity"
+        ));
+        assert!(super::learn_agent_timeout_hint(LearnAgent::Codex).contains("Codex"));
     }
 
     #[test]
