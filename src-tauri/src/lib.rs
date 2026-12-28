@@ -9677,6 +9677,19 @@ fn extract_llm_failure_warnings(stderr: &str) -> Option<String> {
     }
 }
 
+/// The scan had finished when it exited non-zero without a word on stderr
+/// (RUST-ZC: something ended it with code 1 after it had printed the files it
+/// wrote). The CLI prints `[WROTE]` only once every file of that project is on
+/// disk, and a scan it knows failed says so on stderr. Only the text
+/// after the last project's banner counts, so a scan cut short in a later
+/// project still fails.
+fn learn_wrote_before_silent_exit(stdout: &str, stderr: &str) -> bool {
+    stderr.trim().is_empty()
+        && stdout
+            .rsplit_once("\nPath: ")
+            .is_some_and(|(_, last_project)| last_project.contains("\n  [WROTE] "))
+}
+
 /// The normalized signature with only the text after the command capped. The
 /// command is fixed per build, so it never splits an issue, but capping the
 /// whole line let it eat the reason: a Windows CLI path left one letter of
@@ -10638,7 +10651,7 @@ fn execute_headroom_learn_run(
                 format!("{stdout}\n{stderr}")
             };
             let output_tail = crate::state::tail_lines(&merged, 32);
-            if output.status.success() {
+            if output.status.success() || learn_wrote_before_silent_exit(&stdout, &stderr) {
                 if let Some(warnings) = extract_llm_failure_warnings(&stderr) {
                     // The CLI exits 0 here: the analyzer logged a WARNING and
                     // returned zero recommendations. Without this capture the
@@ -18764,6 +18777,25 @@ Some unrelated content.
         let extracted = extract_llm_failure_warnings(stderr).expect("warnings extracted");
         assert_eq!(extracted.matches("LLM analysis failed:").count(), 2);
         assert!(extracted.contains('\n'));
+    }
+
+    /// RUST-ZC: exit 1 with an empty stderr after the patterns were on disk
+    /// told the user the scan had failed.
+    #[test]
+    fn a_scan_that_wrote_its_patterns_survives_a_silent_exit() {
+        let banner =
+            "\r\n====\r\n[codex] codex\r\nPath: C:\\x\r\n====\r\n  Analyzing with codex-cli...\r\n";
+        let wrote = "  Recommendations: 3\r\n\r\n  [WROTE] C:\\Users\\x\\.codex\\AGENTS.md\r\n  - a rule\r\n";
+        let done = format!("{banner}{wrote}");
+        assert!(super::learn_wrote_before_silent_exit(&done, "\r\n"));
+        // A failure that names itself stays a failure, as does a scan ended
+        // before it wrote anything (RUST-YK) or in a later project.
+        assert!(!super::learn_wrote_before_silent_exit(&done, "Traceback"));
+        assert!(!super::learn_wrote_before_silent_exit(banner, ""));
+        assert!(!super::learn_wrote_before_silent_exit(
+            &format!("{done}{banner}"),
+            ""
+        ));
     }
 
     #[test]
