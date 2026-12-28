@@ -10159,13 +10159,27 @@ fn learn_agent_api_unreachable_hint(agent: LearnAgent) -> String {
     )
 }
 
+const LEARN_CLI_TIMEOUT_SECS: u32 = 900;
+
 /// The agent CLI was still working when the analyzer's wall clock ran out:
 /// codex (RUST-ZB), codex through its Windows shim (RUST-TM) and claude
 /// (RUST-Z4) each word it differently. Still reported, since the cap is ours.
 fn learn_failure_is_agent_timeout(text: &str) -> bool {
-    text.contains("did not respond within ")
-        || text.contains("s hard cap.")
-        || (text.contains("Command '") && text.contains("' timed out after "))
+    // A CLI exiting immediately can itself relay a shorter timeout from a
+    // tool or service. Only the analyzer's own verdict gets our retry hint.
+    let codex = format!("` did not respond within {LEARN_CLI_TIMEOUT_SECS}s.");
+    let claude = format!("` exceeded the {LEARN_CLI_TIMEOUT_SECS}s hard cap.");
+    let shim = format!("]' timed out after {LEARN_CLI_TIMEOUT_SECS} seconds");
+    text.lines().any(|line| {
+        let Some((_, reason)) = line
+            .split_once("LLM analysis failed: ")
+            .or_else(|| line.split_once("Analysis failed: "))
+        else {
+            return false;
+        };
+        (reason.starts_with('`') && (reason.contains(&codex) || reason.contains(&claude)))
+            || (reason.starts_with("Command '[") && reason.trim_end().ends_with(&shim))
+    })
 }
 
 /// The user-facing remedy for [`learn_failure_is_agent_timeout`]. Upstream's
@@ -10176,8 +10190,9 @@ fn learn_agent_timeout_hint(agent: LearnAgent) -> String {
         _ => "Claude Code",
     };
     format!(
-        "{cli} was still working on the analysis after 15 minutes, so headroom learn stopped it. \
-         Start the scan again. If it keeps happening, pick a faster model in {cli} first."
+        "{cli} did not finish the analysis within {} minutes, so headroom learn stopped it. \
+         Start the scan again. If it keeps happening, pick a faster model in {cli} first.",
+        LEARN_CLI_TIMEOUT_SECS / 60
     )
 }
 
@@ -10609,7 +10624,10 @@ fn execute_headroom_learn_run(
     // healthy run at five minutes with a hint to raise this very variable.
     // Fifteen minutes: this is a background job with its own step timer in
     // the UI, and the idle cap above still ends a stall within three.
-    command.env("HEADROOM_LEARN_CLI_TIMEOUT_SECS", "900");
+    command.env(
+        "HEADROOM_LEARN_CLI_TIMEOUT_SECS",
+        LEARN_CLI_TIMEOUT_SECS.to_string(),
+    );
     // The analysis is one `claude -p --tools ""` request that nothing reads
     // back, and Claude Code writes `-p` prompts to the 1h cache at 2x input.
     // Direct, this bills the digest at 1x; through our proxy it still gets a
@@ -10853,6 +10871,11 @@ fn finish_headroom_learn_run(
                         (
                             format!("headroom learn needs a newer agent CLI for {project_name}."),
                             learn_agent_cli_outdated_hint(analysis_agent),
+                        )
+                    } else if learn_failure_is_agent_timeout(diagnosis) {
+                        (
+                            format!("headroom learn failed for {project_name}."),
+                            learn_agent_timeout_hint(analysis_agent),
                         )
                     } else {
                         (
@@ -18897,6 +18920,7 @@ Some unrelated content.
     fn fake_learn_run(
         state: &crate::state::AppState,
         stdout: &str,
+        stderr: &str,
         code: i32,
     ) -> super::HeadroomLearnRunResult {
         #[cfg(unix)]
@@ -18918,7 +18942,7 @@ Some unrelated content.
             Ok(std::process::Output {
                 status,
                 stdout: stdout.as_bytes().to_vec(),
-                stderr: Vec::new(),
+                stderr: stderr.as_bytes().to_vec(),
             }),
         )
     }
@@ -18929,11 +18953,11 @@ Some unrelated content.
         let state = crate::state::AppState::new_in(dir.path().into()).unwrap();
         let log = state.tool_manager.headroom_learn_log_path("codex");
         let previous = dir.path().join("previous.log");
-        assert!(fake_learn_run(&state, "first scan", 0).success);
+        assert!(fake_learn_run(&state, "first scan", "", 0).success);
         // Keep a reference to the original file across replacement. A
         // truncate-in-place would change this file as well.
         std::fs::hard_link(&log, &previous).unwrap();
-        assert!(fake_learn_run(&state, "second scan", 0).success);
+        assert!(fake_learn_run(&state, "second scan", "", 0).success);
         assert!(std::fs::read_to_string(&previous)
             .unwrap()
             .contains("first scan"));
@@ -18950,14 +18974,14 @@ Some unrelated content.
         let warning = "  Warning: failed to write recommendations for C:\\x: Permission denied";
         let skipped = "  Skipping (could not scan sessions): Access denied";
         let wrote = format!("{banner}  [WROTE] AGENTS.md\r\n{warning}\r\n{skipped}");
-        let failed = fake_learn_run(&state, &format!("{banner}{warning}"), 0);
+        let failed = fake_learn_run(&state, &format!("{banner}{warning}"), "", 0);
         assert!(!failed.success);
         assert_eq!(failed.error.as_deref(), Some(warning.trim()));
-        let partial = fake_learn_run(&state, &format!("{banner}{skipped}\r\n{wrote}"), 1);
+        let partial = fake_learn_run(&state, &format!("{banner}{skipped}\r\n{wrote}"), "", 1);
         assert!(!partial.success);
         assert_eq!(partial.error.as_deref(), Some(skipped.trim()));
         // Identical lines inside the file are just content.
-        assert!(fake_learn_run(&state, &wrote, 1).success);
+        assert!(fake_learn_run(&state, &wrote, "", 1).success);
     }
 
     /// RUST-ZC: exit 1 with an empty stderr after the patterns were on disk
@@ -18977,6 +19001,32 @@ Some unrelated content.
             &format!("{done}{banner}"),
             ""
         ));
+    }
+
+    #[test]
+    fn learn_timeout_hint_replaces_both_exit_and_warning_advice() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::new_in(dir.path().into()).unwrap();
+        let timeout = "WARNING - LLM analysis failed: `codex exec` did not respond within 900s. Raise HEADROOM_LEARN_CLI_TIMEOUT_SECS";
+        for code in [1, 0] {
+            let run = fake_learn_run(&state, "", timeout, code);
+            assert!(!run.success);
+            let error = run.error.unwrap();
+            assert!(
+                error.contains("15 minutes") && error.contains("Codex"),
+                "{error}"
+            );
+            assert!(!error.contains("HEADROOM_LEARN_CLI_TIMEOUT_SECS"));
+        }
+    }
+
+    #[test]
+    fn learn_timeout_hint_does_not_hide_a_short_service_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::new_in(dir.path().into()).unwrap();
+        let nested = "Analysis failed: `codex exec` failed (exit 1):\nERROR: service did not respond within 10 seconds";
+        let run = fake_learn_run(&state, "", nested, 1);
+        assert!(run.error.unwrap().contains("10 seconds"));
     }
 
     #[test]
