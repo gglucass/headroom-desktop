@@ -9680,7 +9680,8 @@ fn extract_llm_failure_warnings(stderr: &str) -> Option<String> {
 /// The scan had finished when it exited non-zero without a word on stderr
 /// (RUST-ZC: something ended it with code 1 after it had printed the files it
 /// wrote). The CLI prints `[WROTE]` only once every file of that project is on
-/// disk, and a scan it knows failed says so on stderr. Only the text
+/// disk. Analysis errors go to stderr, project errors to stdout (see
+/// `learn_project_error`). Only the text
 /// after the last project's banner counts, so a scan cut short in a later
 /// project still fails.
 fn learn_wrote_before_silent_exit(stdout: &str, stderr: &str) -> bool {
@@ -9688,6 +9689,24 @@ fn learn_wrote_before_silent_exit(stdout: &str, stderr: &str) -> bool {
         && stdout
             .rsplit_once("\nPath: ")
             .is_some_and(|(_, last_project)| last_project.contains("\n  [WROTE] "))
+}
+
+/// The CLI skips a project on a scanner exception or a writer OSError, even
+/// when it is the only project, and still exits zero. These diagnostics are
+/// local only. Stop at each project's first write because the file echoed
+/// after it can contain the very same lines.
+fn learn_project_error(stdout: &str) -> Option<&str> {
+    stdout.split("\nPath: ").skip(1).find_map(|project| {
+        project
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.starts_with("  [WROTE] "))
+            .find(|line| {
+                line.starts_with("  Skipping (could not scan sessions):")
+                    || line.starts_with("  Warning: failed to write recommendations for ")
+            })
+            .map(str::trim)
+    })
 }
 
 /// The normalized signature with only the text after the command capped. The
@@ -10660,7 +10679,26 @@ fn execute_headroom_learn_run(
     // an empty line that pops in later would shift the row.
     state.set_headroom_learn_step("Reading sessions".into());
     let output = stream_headroom_learn_output(state, &mut command);
+    finish_headroom_learn_run(
+        state,
+        agent,
+        run_id,
+        &project_name,
+        analysis_agent,
+        cli_path.as_deref(),
+        output,
+    )
+}
 
+fn finish_headroom_learn_run(
+    state: &AppState,
+    agent: LearnAgent,
+    run_id: &str,
+    project_name: &str,
+    analysis_agent: LearnAgent,
+    cli_path: Option<&Path>,
+    output: std::io::Result<std::process::Output>,
+) -> HeadroomLearnRunResult {
     let (summary, success, error, output_tail, stdout, stderr, status_copy) = match output {
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -10816,6 +10854,16 @@ fn execute_headroom_learn_run(
                         stderr,
                         output.status.to_string(),
                     )
+                } else if let Some(message) = learn_project_error(&stdout) {
+                    (
+                        format!("headroom learn failed for {project_name}."),
+                        false,
+                        Some(message.to_string()),
+                        output_tail,
+                        stdout,
+                        stderr,
+                        output.status.to_string(),
+                    )
                 } else {
                     (
                         format!("headroom learn completed for {project_name}."),
@@ -10894,7 +10942,6 @@ fn execute_headroom_learn_run(
                 let stdout_line_count = stdout.lines().count() as u64;
                 let stderr_tail = crate::state::tail_lines(&stderr, 32).join("\n");
                 let cli_path_str = cli_path
-                    .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "not_found".into());
                 let summary_msg =
@@ -18761,7 +18808,7 @@ Some unrelated content.
         // The run reads every classifier but the dump marker off the diagnosis.
         let source = include_str!("lib.rs").replace('\r', "");
         let (_, run) = source
-            .split_once("fn execute_headroom_learn_run(")
+            .split_once("fn finish_headroom_learn_run(")
             .expect("run fn present");
         let run = &run[..run.find("\nfn ").expect("run fn end")];
         for raw in [
@@ -18801,6 +18848,53 @@ Some unrelated content.
         let extracted = extract_llm_failure_warnings(stderr).expect("warnings extracted");
         assert_eq!(extracted.matches("LLM analysis failed:").count(), 2);
         assert!(extracted.contains('\n'));
+    }
+
+    fn fake_learn_run(
+        state: &crate::state::AppState,
+        stdout: &str,
+        code: i32,
+    ) -> super::HeadroomLearnRunResult {
+        #[cfg(unix)]
+        let status = <std::process::ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(
+            code << 8,
+        );
+        #[cfg(windows)]
+        let status =
+            <std::process::ExitStatus as std::os::windows::process::ExitStatusExt>::from_raw(
+                code as u32,
+            );
+        super::finish_headroom_learn_run(
+            state,
+            LearnAgent::Codex,
+            "codex",
+            "ChatGPT Codex sessions",
+            LearnAgent::Codex,
+            None,
+            Ok(std::process::Output {
+                status,
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: Vec::new(),
+            }),
+        )
+    }
+
+    #[test]
+    fn learn_reports_skipped_projects_even_if_the_cli_succeeds_or_writes_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::new_in(dir.path().into()).unwrap();
+        let banner = "[codex] codex\r\nPath: C:\\x\r\n====\r\n";
+        let warning = "  Warning: failed to write recommendations for C:\\x: Permission denied";
+        let skipped = "  Skipping (could not scan sessions): Access denied";
+        let wrote = format!("{banner}  [WROTE] AGENTS.md\r\n{warning}\r\n{skipped}");
+        let failed = fake_learn_run(&state, &format!("{banner}{warning}"), 0);
+        assert!(!failed.success);
+        assert_eq!(failed.error.as_deref(), Some(warning.trim()));
+        let partial = fake_learn_run(&state, &format!("{banner}{skipped}\r\n{wrote}"), 1);
+        assert!(!partial.success);
+        assert_eq!(partial.error.as_deref(), Some(skipped.trim()));
+        // Identical lines inside the file are just content.
+        assert!(fake_learn_run(&state, &wrote, 1).success);
     }
 
     /// RUST-ZC: exit 1 with an empty stderr after the patterns were on disk
