@@ -9744,9 +9744,21 @@ fn learn_failure_signature(head: &str) -> String {
 /// exit code stays: 1 and 3221226505/0xC0000409 really are different failures,
 /// an error exit versus the CLI crashing.)
 ///
-/// Path-shaped input only: anything without a separator is already bare and is
-/// returned untouched, so a reason that is not command-shaped passes through.
+/// Leave reasons without a recognized command shape alone.
 fn normalize_learn_failure_signature(signature: &str) -> String {
+    // On the Windows shim retry Python prints the entire argv as a list,
+    // without backticks. A user's path must not enter the fingerprint (which
+    // is not scrubbed with the message), or crowd out the timeout itself.
+    if let Some((_, argv)) = signature.split_once("Command '[") {
+        if let Some((args, duration)) = argv.rsplit_once("]' timed out after ") {
+            let cli = if args.contains(", 'exec'") {
+                "Codex"
+            } else {
+                "Agent"
+            };
+            return format!("LLM analysis failed: {cli} command timed out after {duration}");
+        }
+    }
     let Some(open) = signature.find('`') else {
         return signature.to_string();
     };
@@ -9755,9 +9767,14 @@ fn normalize_learn_failure_signature(signature: &str) -> String {
         return signature.to_string();
     };
     let command = &rest[..close];
-    let (program, args) = command
-        .split_once(char::is_whitespace)
-        .unwrap_or((command, ""));
+    // The analyzer joins argv without quotes, even under C:\Users\First Last.
+    let end = command
+        .rfind(" -p ")
+        .max(command.rfind(" exec "))
+        .or_else(|| command.find(char::is_whitespace))
+        .unwrap_or(command.len());
+    let (program, args) = command.split_at(end);
+    let args = args.trim_start();
     // Both separators unconditionally: these strings arrive from Windows hosts
     // and are read on any platform, so `Path` (which does not treat `\` as a
     // separator off Windows) is the wrong tool.
@@ -15818,6 +15835,33 @@ mod tests {
                 .chars()
                 .count(),
             160
+        );
+    }
+
+    #[test]
+    fn learn_timeout_fingerprints_exclude_windows_shim_paths() {
+        let signatures = |user: &str| {
+            let shim = format!(
+                r"LLM analysis failed: Command '['C:\\Users\\{user}\\AppData\\Roaming\\npm\\codex.CMD', 'exec', '--skip-git-repo-check', '-c', 'features.unbounded_connection_retries=false']' timed out after 900 seconds"
+            );
+            let claude = format!(
+                r"Analysis failed: `C:\Users\{user}\AppData\Roaming\npm\claude.CMD -p --verbose` exceeded the 900s hard cap."
+            );
+            [
+                learn_failure_signature(&shim),
+                learn_failure_signature(&claude),
+            ]
+        };
+        let pair = signatures("First Last");
+        assert_eq!(pair, signatures("other"));
+        let [codex, claude] = pair;
+        assert!(
+            codex.contains("Codex") && codex.ends_with("900 seconds"),
+            "{codex}"
+        );
+        assert!(
+            claude.contains("`claude -p --verbose`") && claude.ends_with("900s hard cap."),
+            "{claude}"
         );
     }
 
