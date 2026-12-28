@@ -11,16 +11,25 @@ set -u
 cd "$(dirname "$0")/.."
 
 rust() {
-  # The two ignores are quick-xml DoS advisories reachable only through
+  # The first two ignores are quick-xml DoS advisories reachable only through
   # tauri's own tree (plist 1.8 pins ^0.38, tauri-winrt-notification 0.7
   # pins ^0.37; both reject 0.41, so there is no upgrade from here).
   # Neither parse path takes attacker-controlled XML -- plist reads our
   # own bundle Info.plist, and the notification crate serializes toast XML
   # we generate. Drop these the moment a tauri bump moves the pins;
   # `cargo audit` prints them as unnecessary ignores when that happens.
+  # RUSTSEC-2026-0724 (zbus: a message with an unknown header field ends the
+  # program's D-Bus connection; denial of service, Linux only) names only
+  # >=6.9.0 as fixed, but 5.19.1, the copy we compile, carries the same fix.
+  # Its users are notify-rust (notifications) and tauri-plugin-single-instance,
+  # whose 2.4.1 and latest 2.5.5 both need ^5.9, so 6.x does not resolve. The
+  # lock's other copy, 4.4.0, is never compiled: it belongs to secret-service,
+  # a keyring backend we do not enable. Drop once the advisory lists 5.19.1
+  # and a keyring bump takes 4.4.0 out of the lock.
   cargo audit --file src-tauri/Cargo.lock \
     --ignore RUSTSEC-2026-0194 \
-    --ignore RUSTSEC-2026-0195
+    --ignore RUSTSEC-2026-0195 \
+    --ignore RUSTSEC-2026-0724
 }
 
 npm() {
