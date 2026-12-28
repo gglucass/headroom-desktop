@@ -4707,6 +4707,16 @@ pub(crate) fn classify_upgrade_error(err: &anyhow::Error) -> Option<String> {
         return Some(endpoint_protection_hint_install());
     }
     let chain = chain_raw.to_ascii_lowercase();
+    // Python's tempfile hides the ENOSPC behind this line, so neither the disk
+    // hint nor any other matched: the 0.45.0 upgrade on a full Mac said nothing
+    // (RUST-Z1). Bootstrap reads the same line (`NoUsableTempDir`).
+    if chain.contains("no usable temporary directory") {
+        return Some(
+            "Headroom can't create temporary files, usually because the disk is full. \
+             Free up space and retry."
+                .into(),
+        );
+    }
     // "network" as a word (or `NetworkError`), not as the head of a name:
     // stderr still names the file pip failed on, often under `networkx/`.
     let mentions_network = chain.match_indices("network").any(|(at, word)| {
@@ -5061,15 +5071,10 @@ fn install_claude_code_cli_blocking() -> Result<(), String> {
 /// to trust the folder) or "none".
 #[tauri::command]
 async fn open_claude_code(
-    state: State<'_, AppState>,
+    app: AppHandle,
     prompt: Option<String>,
     vscode: bool,
 ) -> Result<&'static str, String> {
-    let projects = if vscode {
-        Vec::new()
-    } else {
-        state.list_claude_code_projects().unwrap_or_default()
-    };
     tauri::async_runtime::spawn_blocking(move || {
         let claude = claude_cli::detect_claude_cli().filter(|_| !vscode);
         // Without a CLI the extension is the only Claude Code there can be.
@@ -5081,6 +5086,10 @@ async fn open_claude_code(
         let Some(claude) = claude else {
             return Ok("none");
         };
+        let projects = app
+            .state::<AppState>()
+            .list_claude_code_projects()
+            .unwrap_or_default();
         let claude_json = std::fs::read_to_string(client_adapters::home_dir().join(".claude.json"))
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
@@ -5288,12 +5297,14 @@ async fn get_tool_logs(
 }
 
 #[tauri::command]
-async fn get_claude_code_projects(
-    state: State<'_, AppState>,
-) -> Result<Vec<ClaudeCodeProject>, String> {
-    state
-        .list_claude_code_projects()
-        .map_err(|err| err.to_string())
+async fn get_claude_code_projects(app: AppHandle) -> Result<Vec<ClaudeCodeProject>, String> {
+    // Even a warm list checks the learned blocks on each project's volume.
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().list_claude_code_projects()
+    })
+    .await
+    .map_err(|err| err.to_string())?
+    .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -5597,11 +5608,16 @@ async fn submit_headroom_cancellation_intent(
 }
 
 #[tauri::command]
-fn get_headroom_learn_status(
-    state: State<'_, AppState>,
+async fn get_headroom_learn_status(
+    app: AppHandle,
     project_path: Option<String>,
-) -> HeadroomLearnStatus {
-    state.headroom_learn_status(project_path.as_deref())
+) -> Result<HeadroomLearnStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>()
+            .headroom_learn_status(project_path.as_deref())
+    })
+    .await
+    .map_err(|err| err.to_string())
 }
 
 /// On the blocking pool: a cold cache smoke-tests each CLI and falls back to a
@@ -6142,19 +6158,25 @@ async fn delete_live_learning(state: State<'_, AppState>, memory_id: String) -> 
 async fn list_applied_patterns(
     project_path: String,
 ) -> Result<crate::models::AppliedPatterns, String> {
-    Ok(read_applied_patterns_for_project(&project_path))
+    tauri::async_runtime::spawn_blocking(move || read_applied_patterns_for_project(&project_path))
+        .await
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
 async fn list_applied_patterns_for_projects(
     project_paths: Vec<String>,
 ) -> Result<std::collections::HashMap<String, crate::models::AppliedPatterns>, String> {
-    let mut out = std::collections::HashMap::with_capacity(project_paths.len());
-    for p in project_paths {
-        let patterns = read_applied_patterns_for_project(&p);
-        out.insert(p, patterns);
-    }
-    Ok(out)
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = std::collections::HashMap::with_capacity(project_paths.len());
+        for p in project_paths {
+            let patterns = read_applied_patterns_for_project(&p);
+            out.insert(p, patterns);
+        }
+        out
+    })
+    .await
+    .map_err(|err| err.to_string())
 }
 
 fn read_applied_patterns_for_project(project_path: &str) -> crate::models::AppliedPatterns {
@@ -8196,7 +8218,48 @@ fn fatal_app_state_error(err: anyhow::Error) -> ! {
         ),
         windows_sys::Win32::UI::WindowsAndMessaging::MB_OK,
     );
+    // RUST-Z3: a Mac denied ~/Library/Application Support/Headroom for 3h
+    // vanished on each of 43 launches. osascript needs no app or window yet.
+    #[cfg(target_os = "macos")]
+    let _ = crate::proc::command("/usr/bin/osascript")
+        .args(
+            MACOS_CANNOT_START_ALERT
+                .iter()
+                .flat_map(|line| ["-e", line]),
+        )
+        .arg(format!(
+            "Headroom could not open its data folder:\n\n{err:#}\n\n\
+             Check that your Mac account can read and write this folder, then start Headroom again."
+        ))
+        .status();
     panic!("failed to create app state: {err:?}");
+}
+
+/// The text arrives as argv, so a path never needs AppleScript escaping.
+#[cfg(target_os = "macos")]
+const MACOS_CANNOT_START_ALERT: [&str; 3] = [
+    "on run argv",
+    "display alert \"Headroom cannot start\" message (item 1 of argv) as critical",
+    "end run",
+];
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_cannot_start_alert_compiles() {
+    // A syntax error would fail silently at the one moment it matters.
+    let out = std::env::temp_dir().join(format!("hr-alert-{}.scpt", std::process::id()));
+    let status = crate::proc::command("/usr/bin/osacompile")
+        .arg("-o")
+        .arg(&out)
+        .args(
+            MACOS_CANNOT_START_ALERT
+                .iter()
+                .flat_map(|line| ["-e", line]),
+        )
+        .status()
+        .unwrap();
+    let _ = std::fs::remove_file(&out);
+    assert!(status.success());
 }
 
 /// On its own thread: a modal dialog pumps its thread's messages, and on the
@@ -9614,6 +9677,38 @@ fn extract_llm_failure_warnings(stderr: &str) -> Option<String> {
     }
 }
 
+/// The scan had finished when it exited non-zero without a word on stderr
+/// (RUST-ZC: something ended it with code 1 after it had printed the files it
+/// wrote). The CLI prints `[WROTE]` only once every file of that project is on
+/// disk. Analysis errors go to stderr, project errors to stdout (see
+/// `learn_project_error`). Only the text
+/// after the last project's banner counts, so a scan cut short in a later
+/// project still fails.
+fn learn_wrote_before_silent_exit(stdout: &str, stderr: &str) -> bool {
+    stderr.trim().is_empty()
+        && stdout
+            .rsplit_once("\nPath: ")
+            .is_some_and(|(_, last_project)| last_project.contains("\n  [WROTE] "))
+}
+
+/// The CLI skips a project on a scanner exception or a writer OSError, even
+/// when it is the only project, and still exits zero. These diagnostics are
+/// local only. Stop at each project's first write because the file echoed
+/// after it can contain the very same lines.
+fn learn_project_error(stdout: &str) -> Option<&str> {
+    stdout.split("\nPath: ").skip(1).find_map(|project| {
+        project
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.starts_with("  [WROTE] "))
+            .find(|line| {
+                line.starts_with("  Skipping (could not scan sessions):")
+                    || line.starts_with("  Warning: failed to write recommendations for ")
+            })
+            .map(str::trim)
+    })
+}
+
 /// The normalized signature with only the text after the command capped. The
 /// command is fixed per build, so it never splits an issue, but capping the
 /// whole line let it eat the reason: a Windows CLI path left one letter of
@@ -9649,9 +9744,21 @@ fn learn_failure_signature(head: &str) -> String {
 /// exit code stays: 1 and 3221226505/0xC0000409 really are different failures,
 /// an error exit versus the CLI crashing.)
 ///
-/// Path-shaped input only: anything without a separator is already bare and is
-/// returned untouched, so a reason that is not command-shaped passes through.
+/// Leave reasons without a recognized command shape alone.
 fn normalize_learn_failure_signature(signature: &str) -> String {
+    // On the Windows shim retry Python prints the entire argv as a list,
+    // without backticks. A user's path must not enter the fingerprint (which
+    // is not scrubbed with the message), or crowd out the timeout itself.
+    if let Some((_, argv)) = signature.split_once("Command '[") {
+        if let Some((args, duration)) = argv.rsplit_once("]' timed out after ") {
+            let cli = if args.contains(", 'exec'") {
+                "Codex"
+            } else {
+                "Agent"
+            };
+            return format!("LLM analysis failed: {cli} command timed out after {duration}");
+        }
+    }
     let Some(open) = signature.find('`') else {
         return signature.to_string();
     };
@@ -9660,9 +9767,14 @@ fn normalize_learn_failure_signature(signature: &str) -> String {
         return signature.to_string();
     };
     let command = &rest[..close];
-    let (program, args) = command
-        .split_once(char::is_whitespace)
-        .unwrap_or((command, ""));
+    // The analyzer joins argv without quotes, even under C:\Users\First Last.
+    let end = command
+        .rfind(" -p ")
+        .max(command.rfind(" exec "))
+        .or_else(|| command.find(char::is_whitespace))
+        .unwrap_or(command.len());
+    let (program, args) = command.split_at(end);
+    let args = args.trim_start();
     // Both separators unconditionally: these strings arrive from Windows hosts
     // and are read on any platform, so `Path` (which does not treat `\` as a
     // separator off Windows) is the wrong tool.
@@ -10044,6 +10156,43 @@ fn learn_agent_api_unreachable_hint(agent: LearnAgent) -> String {
     format!(
         "{cli} could not reach its API -- it retried and gave up -- so headroom learn could not \
          run its analysis. Check this machine's connection, then start the scan again."
+    )
+}
+
+const LEARN_CLI_TIMEOUT_SECS: u32 = 900;
+
+/// The agent CLI was still working when the analyzer's wall clock ran out:
+/// codex (RUST-ZB), codex through its Windows shim (RUST-TM) and claude
+/// (RUST-Z4) each word it differently. Still reported, since the cap is ours.
+fn learn_failure_is_agent_timeout(text: &str) -> bool {
+    // A CLI exiting immediately can itself relay a shorter timeout from a
+    // tool or service. Only the analyzer's own verdict gets our retry hint.
+    let codex = format!("` did not respond within {LEARN_CLI_TIMEOUT_SECS}s.");
+    let claude = format!("` exceeded the {LEARN_CLI_TIMEOUT_SECS}s hard cap.");
+    let shim = format!("]' timed out after {LEARN_CLI_TIMEOUT_SECS} seconds");
+    text.lines().any(|line| {
+        let Some((_, reason)) = line
+            .split_once("LLM analysis failed: ")
+            .or_else(|| line.split_once("Analysis failed: "))
+        else {
+            return false;
+        };
+        (reason.starts_with('`') && (reason.contains(&codex) || reason.contains(&claude)))
+            || (reason.starts_with("Command '[") && reason.trim_end().ends_with(&shim))
+    })
+}
+
+/// The user-facing remedy for [`learn_failure_is_agent_timeout`]. Upstream's
+/// own advice is to raise a variable `execute_headroom_learn_run` sets itself.
+fn learn_agent_timeout_hint(agent: LearnAgent) -> String {
+    let cli = match agent {
+        LearnAgent::Codex => "Codex",
+        _ => "Claude Code",
+    };
+    format!(
+        "{cli} did not finish the analysis within {} minutes, so headroom learn stopped it. \
+         Start the scan again. If it keeps happening, pick a faster model in {cli} first.",
+        LEARN_CLI_TIMEOUT_SECS / 60
     )
 }
 
@@ -10475,7 +10624,10 @@ fn execute_headroom_learn_run(
     // healthy run at five minutes with a hint to raise this very variable.
     // Fifteen minutes: this is a background job with its own step timer in
     // the UI, and the idle cap above still ends a stall within three.
-    command.env("HEADROOM_LEARN_CLI_TIMEOUT_SECS", "900");
+    command.env(
+        "HEADROOM_LEARN_CLI_TIMEOUT_SECS",
+        LEARN_CLI_TIMEOUT_SECS.to_string(),
+    );
     // The analysis is one `claude -p --tools ""` request that nothing reads
     // back, and Claude Code writes `-p` prompts to the 1h cache at 2x input.
     // Direct, this bills the digest at 1x; through our proxy it still gets a
@@ -10562,7 +10714,26 @@ fn execute_headroom_learn_run(
     // an empty line that pops in later would shift the row.
     state.set_headroom_learn_step("Reading sessions".into());
     let output = stream_headroom_learn_output(state, &mut command);
+    finish_headroom_learn_run(
+        state,
+        agent,
+        run_id,
+        &project_name,
+        analysis_agent,
+        cli_path.as_deref(),
+        output,
+    )
+}
 
+fn finish_headroom_learn_run(
+    state: &AppState,
+    agent: LearnAgent,
+    run_id: &str,
+    project_name: &str,
+    analysis_agent: LearnAgent,
+    cli_path: Option<&Path>,
+    output: std::io::Result<std::process::Output>,
+) -> HeadroomLearnRunResult {
     let (summary, success, error, output_tail, stdout, stderr, status_copy) = match output {
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -10575,7 +10746,7 @@ fn execute_headroom_learn_run(
                 format!("{stdout}\n{stderr}")
             };
             let output_tail = crate::state::tail_lines(&merged, 32);
-            if output.status.success() {
+            if output.status.success() || learn_wrote_before_silent_exit(&stdout, &stderr) {
                 if let Some(warnings) = extract_llm_failure_warnings(&stderr) {
                     // The CLI exits 0 here: the analyzer logged a WARNING and
                     // returned zero recommendations. Without this capture the
@@ -10701,6 +10872,11 @@ fn execute_headroom_learn_run(
                             format!("headroom learn needs a newer agent CLI for {project_name}."),
                             learn_agent_cli_outdated_hint(analysis_agent),
                         )
+                    } else if learn_failure_is_agent_timeout(diagnosis) {
+                        (
+                            format!("headroom learn failed for {project_name}."),
+                            learn_agent_timeout_hint(analysis_agent),
+                        )
                     } else {
                         (
                             format!(
@@ -10713,6 +10889,16 @@ fn execute_headroom_learn_run(
                         summary,
                         false,
                         Some(detail),
+                        output_tail,
+                        stdout,
+                        stderr,
+                        output.status.to_string(),
+                    )
+                } else if let Some(message) = learn_project_error(&stdout) {
+                    (
+                        format!("headroom learn failed for {project_name}."),
+                        false,
+                        Some(message.to_string()),
                         output_tail,
                         stdout,
                         stderr,
@@ -10796,7 +10982,6 @@ fn execute_headroom_learn_run(
                 let stdout_line_count = stdout.lines().count() as u64;
                 let stderr_tail = crate::state::tail_lines(&stderr, 32).join("\n");
                 let cli_path_str = cli_path
-                    .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "not_found".into());
                 let summary_msg =
@@ -10904,6 +11089,8 @@ fn execute_headroom_learn_run(
                     learn_agent_unparseable_output_hint(analysis_agent)
                 } else if agent_cli_outdated {
                     learn_agent_cli_outdated_hint(analysis_agent)
+                } else if learn_failure_is_agent_timeout(diagnosis) {
+                    learn_agent_timeout_hint(analysis_agent)
                 } else {
                     format!(
                         "headroom learn exited with {}.\n{}",
@@ -10970,11 +11157,11 @@ fn execute_headroom_learn_run(
         stdout,
         stderr
     );
-    if let Some(parent) = log_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    // The log's mtime is also the project's last-run timestamp. Publish the
+    // new timestamp only with a complete log, even on a full disk.
+    if let Err(err) = client_adapters::atomic_write(&log_path, log_content.as_bytes()) {
+        log::info!("Could not save headroom learn log: {err}");
     }
-    // direct-write: Headroom's own per-run learn log, overwritten each run
-    let _ = std::fs::write(log_path, log_content);
 
     HeadroomLearnRunResult {
         success,
@@ -15674,6 +15861,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn learn_timeout_fingerprints_exclude_windows_shim_paths() {
+        let signatures = |user: &str| {
+            let shim = format!(
+                r"LLM analysis failed: Command '['C:\\Users\\{user}\\AppData\\Roaming\\npm\\codex.CMD', 'exec', '--skip-git-repo-check', '-c', 'features.unbounded_connection_retries=false']' timed out after 900 seconds"
+            );
+            let claude = format!(
+                r"Analysis failed: `C:\Users\{user}\AppData\Roaming\npm\claude.CMD -p --verbose` exceeded the 900s hard cap."
+            );
+            [
+                learn_failure_signature(&shim),
+                learn_failure_signature(&claude),
+            ]
+        };
+        let pair = signatures("First Last");
+        assert_eq!(pair, signatures("other"));
+        let [codex, claude] = pair;
+        assert!(
+            codex.contains("Codex") && codex.ends_with("900 seconds"),
+            "{codex}"
+        );
+        assert!(
+            claude.contains("`claude -p --verbose`") && claude.ends_with("900s hard cap."),
+            "{claude}"
+        );
+    }
+
     /// Anything not command-shaped passes through untouched -- the normalizer
     /// must never eat a reason it does not recognize.
     #[test]
@@ -17147,6 +17361,31 @@ Some unrelated content.
             body.contains("spawn_blocking(") && detached < gates,
             "the fetch belongs on the blocking pool and the gate on its own thread: {body}"
         );
+    }
+
+    #[test]
+    fn learn_project_reads_run_on_the_blocking_pool() {
+        let source = include_str!("lib.rs").replace('\r', "");
+        for (command, read) in [
+            ("get_headroom_learn_status", ".headroom_learn_status("),
+            ("get_claude_code_projects", ".list_claude_code_projects("),
+            ("open_claude_code", ".list_claude_code_projects("),
+            (
+                "list_applied_patterns",
+                "read_applied_patterns_for_project(",
+            ),
+            (
+                "list_applied_patterns_for_projects",
+                "read_applied_patterns_for_project(",
+            ),
+        ] {
+            let (attr, body) = tauri_command_source(&source, command);
+            let before_read = body.split_once(read).expect("project read").0;
+            assert!(
+                attr.trim_end().ends_with("async") && before_read.contains("spawn_blocking("),
+                "{command} must move project I/O off the UI and async workers: {body}"
+            );
+        }
     }
 
     /// A forced Re-check runs the CLI smoke tests and a `$SHELL -ilc` probe
@@ -18636,7 +18875,7 @@ Some unrelated content.
         // The run reads every classifier but the dump marker off the diagnosis.
         let source = include_str!("lib.rs").replace('\r', "");
         let (_, run) = source
-            .split_once("fn execute_headroom_learn_run(")
+            .split_once("fn finish_headroom_learn_run(")
             .expect("run fn present");
         let run = &run[..run.find("\nfn ").expect("run fn end")];
         for raw in [
@@ -18676,6 +18915,135 @@ Some unrelated content.
         let extracted = extract_llm_failure_warnings(stderr).expect("warnings extracted");
         assert_eq!(extracted.matches("LLM analysis failed:").count(), 2);
         assert!(extracted.contains('\n'));
+    }
+
+    fn fake_learn_run(
+        state: &crate::state::AppState,
+        stdout: &str,
+        stderr: &str,
+        code: i32,
+    ) -> super::HeadroomLearnRunResult {
+        #[cfg(unix)]
+        let status = <std::process::ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(
+            code << 8,
+        );
+        #[cfg(windows)]
+        let status =
+            <std::process::ExitStatus as std::os::windows::process::ExitStatusExt>::from_raw(
+                code as u32,
+            );
+        super::finish_headroom_learn_run(
+            state,
+            LearnAgent::Codex,
+            "codex",
+            "ChatGPT Codex sessions",
+            LearnAgent::Codex,
+            None,
+            Ok(std::process::Output {
+                status,
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: stderr.as_bytes().to_vec(),
+            }),
+        )
+    }
+
+    #[test]
+    fn learn_publishes_a_new_log_without_truncating_the_previous_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::new_in(dir.path().into()).unwrap();
+        let log = state.tool_manager.headroom_learn_log_path("codex");
+        let previous = dir.path().join("previous.log");
+        assert!(fake_learn_run(&state, "first scan", "", 0).success);
+        // Keep a reference to the original file across replacement. A
+        // truncate-in-place would change this file as well.
+        std::fs::hard_link(&log, &previous).unwrap();
+        assert!(fake_learn_run(&state, "second scan", "", 0).success);
+        assert!(std::fs::read_to_string(&previous)
+            .unwrap()
+            .contains("first scan"));
+        assert!(std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("second scan"));
+    }
+
+    #[test]
+    fn learn_reports_skipped_projects_even_if_the_cli_succeeds_or_writes_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::new_in(dir.path().into()).unwrap();
+        let banner = "[codex] codex\r\nPath: C:\\x\r\n====\r\n";
+        let warning = "  Warning: failed to write recommendations for C:\\x: Permission denied";
+        let skipped = "  Skipping (could not scan sessions): Access denied";
+        let wrote = format!("{banner}  [WROTE] AGENTS.md\r\n{warning}\r\n{skipped}");
+        let failed = fake_learn_run(&state, &format!("{banner}{warning}"), "", 0);
+        assert!(!failed.success);
+        assert_eq!(failed.error.as_deref(), Some(warning.trim()));
+        let partial = fake_learn_run(&state, &format!("{banner}{skipped}\r\n{wrote}"), "", 1);
+        assert!(!partial.success);
+        assert_eq!(partial.error.as_deref(), Some(skipped.trim()));
+        // Identical lines inside the file are just content.
+        assert!(fake_learn_run(&state, &wrote, "", 1).success);
+    }
+
+    /// RUST-ZC: exit 1 with an empty stderr after the patterns were on disk
+    /// told the user the scan had failed.
+    #[test]
+    fn a_scan_that_wrote_its_patterns_survives_a_silent_exit() {
+        let banner =
+            "\r\n====\r\n[codex] codex\r\nPath: C:\\x\r\n====\r\n  Analyzing with codex-cli...\r\n";
+        let wrote = "  Recommendations: 3\r\n\r\n  [WROTE] C:\\Users\\x\\.codex\\AGENTS.md\r\n  - a rule\r\n";
+        let done = format!("{banner}{wrote}");
+        assert!(super::learn_wrote_before_silent_exit(&done, "\r\n"));
+        // A failure that names itself stays a failure, as does a scan ended
+        // before it wrote anything (RUST-YK) or in a later project.
+        assert!(!super::learn_wrote_before_silent_exit(&done, "Traceback"));
+        assert!(!super::learn_wrote_before_silent_exit(banner, ""));
+        assert!(!super::learn_wrote_before_silent_exit(
+            &format!("{done}{banner}"),
+            ""
+        ));
+    }
+
+    #[test]
+    fn learn_timeout_hint_replaces_both_exit_and_warning_advice() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::new_in(dir.path().into()).unwrap();
+        let timeout = "WARNING - LLM analysis failed: `codex exec` did not respond within 900s. Raise HEADROOM_LEARN_CLI_TIMEOUT_SECS";
+        for code in [1, 0] {
+            let run = fake_learn_run(&state, "", timeout, code);
+            assert!(!run.success);
+            let error = run.error.unwrap();
+            assert!(
+                error.contains("15 minutes") && error.contains("Codex"),
+                "{error}"
+            );
+            assert!(!error.contains("HEADROOM_LEARN_CLI_TIMEOUT_SECS"));
+        }
+    }
+
+    #[test]
+    fn learn_timeout_hint_does_not_hide_a_short_service_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::new_in(dir.path().into()).unwrap();
+        let nested = "Analysis failed: `codex exec` failed (exit 1):\nERROR: service did not respond within 10 seconds";
+        let run = fake_learn_run(&state, "", nested, 1);
+        assert!(run.error.unwrap().contains("10 seconds"));
+    }
+
+    #[test]
+    fn learn_failure_is_agent_timeout_matches_each_cli_wording() {
+        for stderr in [
+            // RUST-ZB, RUST-Z4 and RUST-TM, shortened.
+            "Analysis failed: `codex exec --skip-git-repo-check` did not respond within 900s. Check network connectivity",
+            "Analysis failed: `claude -p --verbose` exceeded the 900s hard cap. Raise HEADROOM_LEARN_CLI_TIMEOUT_SECS",
+            "Analysis failed: Command '['codex.CMD', 'exec']' timed out after 900 seconds",
+        ] {
+            assert!(super::learn_failure_is_agent_timeout(stderr), "{stderr}");
+        }
+        // The idle watchdog has its own, connection-shaped remedy.
+        assert!(!super::learn_failure_is_agent_timeout(
+            "Analysis failed: `claude -p` produced no output for 180s. Check network connectivity"
+        ));
+        assert!(super::learn_agent_timeout_hint(LearnAgent::Codex).contains("Codex"));
     }
 
     #[test]
@@ -19723,6 +20091,14 @@ Some unrelated content.
             hint.contains("disk space"),
             "expected disk hint, got: {hint}"
         );
+
+        // RUST-Z1 verbatim: tempfile's wording, no ENOSPC anywhere.
+        let no_tempdir = pip_failure(
+            "FileNotFoundError: [Errno 2] No usable temporary directory found in \
+             ['/var/folders/kl/x/T/', '/tmp', '/var/tmp', '/usr/tmp']",
+        );
+        let hint = classify_upgrade_error(&no_tempdir).expect("must classify");
+        assert!(hint.contains("disk is full"), "got: {hint}");
 
         let file_lock = pip_failure(
             "ERROR: Could not install packages due to an OSError: [WinError 32] \

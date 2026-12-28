@@ -105,7 +105,17 @@ fn scrub_memory_md_file(path: &Path) -> std::io::Result<usize> {
     // Not UTF-8 (RUST-H8: a Windows editor saved it as UTF-16/ANSI): the
     // learner only ever writes UTF-8, so its section cannot be in there, and
     // a lossy round-trip would corrupt the user's own notes. Skip quietly.
-    let Ok(original) = String::from_utf8(fs::read(path)?) else {
+    // The user's file, not ours: one we cannot read (RUST-YZ, Windows access
+    // denied) holds nothing we can scrub, and a warn named a new path and
+    // locale per host, so each one opened a fresh Sentry issue.
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            log::info!("memory_scrubber: skipping {}: {err}", path.display());
+            return Ok(0);
+        }
+    };
+    let Ok(original) = String::from_utf8(bytes) else {
         log::info!(
             "memory_scrubber: skipping {}: not valid UTF-8",
             path.display()
@@ -352,6 +362,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().join("does-not-exist");
         assert!(discover_memory_md_files_in(&missing).is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_memory_file_is_skipped_not_an_error() {
+        // A directory named MEMORY.md fails the read on every OS (RUST-YZ's
+        // access denied stands in for any read error).
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("MEMORY.md");
+        fs::create_dir(&path).unwrap();
+        assert_eq!(scrub_memory_md_file(&path).unwrap(), 0);
     }
 
     #[test]

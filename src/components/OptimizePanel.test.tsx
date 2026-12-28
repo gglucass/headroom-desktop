@@ -49,6 +49,14 @@ describe("OptimizePanel", () => {
     expect(invokeMock).not.toHaveBeenCalled();
   });
 
+  it("keeps passive learnings accessible before the first scan", () => {
+    render(
+      <OptimizePanel projectPath="/proj" preloadedApplied={samplePatterns} neverScanned />
+    );
+    expect(screen.getByRole("button", { name: /2 learnings/i })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /1 reminder/i })).toBeEnabled();
+  });
+
   it("disables pills when the preloaded counts are zero", () => {
     render(
       <OptimizePanel

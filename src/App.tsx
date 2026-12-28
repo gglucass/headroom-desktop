@@ -217,6 +217,8 @@ import {
   loadDashboard,
   runtimeStatusPollMs,
   serializeState,
+  createLearnReader,
+  useAppliedPatternsForProjects,
   useWindowFocused,
   whenWindowVisible,
   type TrayView
@@ -249,7 +251,6 @@ import type {
   HeadroomLearnStatus,
   HeadroomSubscriptionTier,
   ActivityFeedResponse,
-  AppliedPatterns,
   HourlySavingsPoint,
   OutputReduction,
   OutputWarmup,
@@ -1906,14 +1907,13 @@ export default function App() {
   const [rtkActivityLines, setRtkActivityLines] = useState<string[]>([]);
   const rtkActivityRef = useRef<HTMLPreElement | null>(null);
   const [claudeProjects, setClaudeProjects] = useState<ClaudeCodeProject[]>([]);
+  const projectReader = useRef(createLearnReader<ClaudeCodeProject[]>());
   const [claudeProjectsBusy, setClaudeProjectsBusy] = useState(false);
   const [claudeProjectsError, setClaudeProjectsError] = useState<string | null>(null);
   const [showAllClaudeProjects, setShowAllClaudeProjects] = useState(false);
   const [selectedClaudeProjectPath, setSelectedClaudeProjectPath] = useState<string | null>(null);
   const [headroomLearnStatus, setHeadroomLearnStatus] =
     useState<HeadroomLearnStatus>(idleHeadroomLearnStatus);
-  const [optimizeAppliedByProject, setOptimizeAppliedByProject] =
-    useState<Record<string, AppliedPatterns> | null>(null);
   const [optimizeAppliedRefreshTick, setOptimizeAppliedRefreshTick] = useState(0);
   const previousHeadroomLearnRunningRef = useRef(false);
   const [headroomLearnBusy, setHeadroomLearnBusy] = useState(false);
@@ -3387,12 +3387,13 @@ export default function App() {
     }
 
     let active = true;
+    const readStatus = createLearnReader<HeadroomLearnStatus>();
     const refreshLearnStatus = () => {
-      void invoke<HeadroomLearnStatus>("get_headroom_learn_status", {
+      void readStatus(() => invoke<HeadroomLearnStatus>("get_headroom_learn_status", {
         projectPath: selectedClaudeProjectPath
-      })
+      }))
         .then((status) => {
-          if (active) {
+          if (active && status) {
             setHeadroomLearnStatus(status);
           }
         })
@@ -3404,6 +3405,18 @@ export default function App() {
               summary: "Could not read headroom learn status."
             }));
           }
+        });
+      // A scan run from a terminal shows up here. Not refreshClaudeProjects:
+      // its busy flag would disable every Scan button on each tick.
+      void projectReader.current(() => invoke<ClaudeCodeProject[]>("get_claude_code_projects"))
+        .then((projects) => {
+          if (active && projects) {
+            setClaudeProjectsError(null);
+            applyClaudeProjectsIfChanged(projects);
+          }
+        })
+        .catch(() => {
+          // Keep the last list; opening the tab reports a real error.
         });
     };
 
@@ -3464,41 +3477,12 @@ export default function App() {
     headroomLearnStatus.success
   ]);
 
-  const claudeProjectPathsKey = claudeProjects
-    .map((project) => project.projectPath)
-    .sort()
-    .join("\t");
-  // Batched applied-patterns fetch: one IPC instead of one per OptimizePanel.
-  useEffect(() => {
-    if (activeView !== "optimization") {
-      return;
-    }
-    const paths = claudeProjectPathsKey === "" ? [] : claudeProjectPathsKey.split("\t");
-    if (paths.length === 0) {
-      setOptimizeAppliedByProject({});
-      return;
-    }
-    let active = true;
-    invoke<Record<string, AppliedPatterns>>("list_applied_patterns_for_projects", {
-      projectPaths: paths,
-    })
-      .then((result) => {
-        if (!active) return;
-        setOptimizeAppliedByProject(result);
-      })
-      .catch(() => {
-        if (!active) return;
-        setOptimizeAppliedByProject(null);
-      });
-    return () => {
-      active = false;
-    };
-  }, [
-    activeView,
-    claudeProjectPathsKey,
+  const optimizeAppliedByProject = useAppliedPatternsForProjects(
+    activeView === "optimization",
+    claudeProjects,
     headroomLearnStatus.finishedAt,
-    optimizeAppliedRefreshTick,
-  ]);
+    optimizeAppliedRefreshTick
+  );
 
   // Keep connectorPhase in sync with the connector enabled state from the backend.
   // Any supported connector (Claude Code, Codex, ...) being enabled counts as
@@ -4270,8 +4254,11 @@ export default function App() {
     setClaudeProjectsBusy(true);
     try {
       setClaudeProjectsError(null);
-      const projects = await invoke<ClaudeCodeProject[]>("get_claude_code_projects");
-      applyClaudeProjectsIfChanged(projects);
+      const projects = await projectReader.current(
+        () => invoke<ClaudeCodeProject[]>("get_claude_code_projects"),
+        true
+      );
+      if (projects) applyClaudeProjectsIfChanged(projects);
     } catch (error) {
       setClaudeProjectsError(
         describeInvokeError(error, "Could not load Claude Code projects.")

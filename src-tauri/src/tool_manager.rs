@@ -589,6 +589,77 @@ if _hd_sbg_flag.strip().lower() not in ("", "0", "false", "no", "off"):
     except Exception:
         pass
 
+# --- ORT arena hands memory back after each run (Windows, customer 12-18) -----
+# On Windows the wheel keeps ONNX Runtime's CPU arena on for every model
+# (`cpu_arena_enabled`: without it inference runs 2-3 orders of magnitude
+# slower, onnxruntime#11627), and an arena never shrinks: each session keeps
+# the largest working set it ever needed, so one busy Windows proxy held
+# 2.4 GB. The wheel shrinks only fastembed's arena, and only on macOS. When
+# onnxruntime first loads, every InferenceSession.run that brings no
+# RunOptions of its own gets `memory.enable_memory_arena_shrinkage`, so the
+# arena keeps its speed inside a run and frees its idle regions after it. Only
+# sessions with the arena on get it: on one built with the arena off (rapidocr's
+# OCR models) the option fails every run with INVALID_ARGUMENT. A process that
+# never imports onnxruntime never pays for it. Windows only (macOS and Linux run
+# Headroom's models with the arena off); "1" also arms it elsewhere. Exact-pin gated to 0.45.0. Kill switch: HEADROOM_ORT_ARENA_SHRINK=0.
+_hd_oas_flag = _hd_os.environ.get("HEADROOM_ORT_ARENA_SHRINK", "").strip().lower()
+if (_hd_sys.platform == "win32" and _hd_oas_flag not in ("0", "false", "no", "off")) or _hd_oas_flag in (
+    "1",
+    "true",
+    "yes",
+    "on",
+):
+    try:
+        import importlib.metadata as _hd_oas_meta
+
+        if _hd_oas_meta.version("headroom-ai") == "0.45.0":
+
+            def _hd_oas_patch(ort):
+                options = ort.RunOptions()
+                options.add_run_config_entry("memory.enable_memory_arena_shrinkage", "cpu:0")
+                run = ort.InferenceSession.run
+
+                def _hd_oas_run(self, output_names, input_feed, run_options=None):
+                    if run_options is None and getattr(self.get_session_options(), "enable_cpu_mem_arena", False):
+                        run_options = options
+                    return run(self, output_names, input_feed, run_options)
+
+                ort.InferenceSession.run = _hd_oas_run
+
+            class _HdOrtArenaShrink:
+                @classmethod
+                def find_spec(cls, name, path=None, target=None):
+                    # Not one-shot here: the wheel probes find_spec("onnxruntime")
+                    # without importing it, which would use the hook up.
+                    if name != "onnxruntime":
+                        return None
+                    for finder in _hd_sys.meta_path:
+                        find = None if finder is cls else getattr(finder, "find_spec", None)
+                        spec = find(name, path, target) if find else None
+                        if spec is not None:
+                            break
+                    else:
+                        return None
+                    exec_module = getattr(spec.loader, "exec_module", None)
+                    if exec_module is None:
+                        return spec
+
+                    def _hd_oas_exec(module):
+                        exec_module(module)
+                        try:
+                            _hd_sys.meta_path.remove(cls)
+                            _hd_oas_patch(module)
+                        except Exception as exc:
+                            _hd_sys.stderr.write("WARNING:headroom.desktop:ORT arena shrinkage not armed: %r\n" % (exc,))
+
+                    spec.loader.exec_module = _hd_oas_exec
+                    return spec
+
+            _hd_sys.meta_path.insert(0, _HdOrtArenaShrink)
+            _hd_bound.add("ort_arena_shrink")
+    except Exception:
+        pass
+
 # --- Pre-bind stall dump (desktop diagnostic, RUST-P1) ------------------------
 # A backend that never binds its port is killed at the desktop's startup
 # timeout. On unix that kill starts with SIGABRT, so faulthandler leaves every
@@ -1972,6 +2043,7 @@ _HD_VENDORS = (
     "startup_stall_dump",
     "skip_wmi",
     "sklearn_block_guard",
+    "ort_arena_shrink",
 )
 if _hd_os.environ.get("HEADROOM_SDK") == "headroom-desktop-proxy" and _hd_sys.argv[:1] != ["-c"]:
     try:
@@ -2117,8 +2189,8 @@ fn receipt_requires_atomic_rebuild(previous_version: &str) -> bool {
         None => true,
     }
 }
-const RTK_VERSION: &str = "1.2.0";
-const MARKITDOWN_PINNED_VERSION: &str = "0.1.9";
+const RTK_VERSION: &str = "1.3.0";
+const MARKITDOWN_PINNED_VERSION: &str = "0.1.10";
 const SERENA_PINNED_VERSION: &str =
     serena_pinned_version(cfg!(all(target_os = "macos", target_arch = "x86_64")));
 
@@ -2147,7 +2219,7 @@ const fn serena_pinned_version(intel_mac: bool) -> &'static str {
 /// symbol query failed after a clean install, so uv lives in serena's venv and
 /// the MCP entry points `UVX` at it.
 const SERENA_UV_PINNED_VERSION: &str = "0.12.23";
-const CONTEXT7_PINNED_VERSION: &str = "4.7.1";
+const CONTEXT7_PINNED_VERSION: &str = "4.9.7";
 /// Context7's own hosted MCP server. The server ignores `via=headroom`; it is
 /// how uninstall tells this entry from one a user added by hand, which
 /// Context7's own docs tell them to do.
@@ -2731,24 +2803,24 @@ fn fetch_plugin_version(repo: &str) -> Option<String> {
 }
 const RTK_GAIN_RETRY: Duration = Duration::from_secs(600);
 const RTK_SHA256_MACOS_AARCH64: &str =
-    "1959bd6d89a729ccdee176b7141490bbe750820f032c74f29a752576f2495254";
+    "a6c8188d84e0f412418748febb2fe9ae819bf79974d7822384b072a7f9de10fc";
 const RTK_SHA256_MACOS_X86_64: &str =
-    "48f8cee63ae0b4853f9a77d7839e62ffcca18ef88c408f8a93d4e69986b1ab82";
+    "ba587b28643cdb883985b9546a8c919ca115f443c18d423549276f3211ae9fcb";
 const RTK_SHA256_LINUX_AARCH64: &str =
-    "6d176358458801879b445f1b420e3a9b47d2f0898b4c590f99ff94518654091c";
+    "3b25b27eb22eb07d0d2f65cff338efb93aa96aae6f2e37c92e5c824db848f125";
 const RTK_SHA256_LINUX_X86_64: &str =
-    "a28407dc13038bdc9c2a1f5a047b0c636e0c1d495b15523576e2adb992a06a17";
+    "e24a74d05cc66fe7e4eaa31421198314bbb68ad434570141808c58ee2bf4035a";
 /// Upstream's Windows zip: what sign-windows-rtk.yml checks before signing.
 #[allow(dead_code)] // read from this file by sign-windows-rtk.yml and bump-addons.py
 const RTK_SHA256_WINDOWS_X86_64: &str =
-    "d105aaaa55822252f04ac28989e9069c1ea61755ca561940d887cb0b89c785fc";
+    "dafffdafcaf7213a5ce125e5d1ffe17207ce93bbb7b69214199b0bef11dc1341";
 /// The version and sha256 of the zip Windows installs: upstream's, re-packed
 /// with rtk.exe signed by Garm Tech BV (tag `signed-rtk-<version>`, see
 /// sign-windows-rtk.yml). Smart App Control blocks the unsigned rtk.exe
 /// (customer report 2026-12-03). An rtk bump must re-sign before it ships.
 const RTK_SIGNED_WINDOWS_X86_64: (&str, &str) = (
-    "1.2.0",
-    "2acec95800bc9f1aa5a302ffb0963f61452fca0c7d734bc18928b43dc6983fb4",
+    "1.3.0",
+    "46a5e247517b54faf822df27cc99ed4b716f7a9a51dcb7b70121e72f12be1652",
 );
 const PYTHON_STANDALONE_RELEASE: &str = "20251014";
 const PYTHON_SHA256_MACOS_AARCH64: &str =
@@ -3096,7 +3168,11 @@ pub struct RtkGainSummary {
 
 #[derive(Debug, Clone)]
 struct HeadroomLearnMetadata {
-    learned_at: Option<String>,
+    /// Older blocks without a scan stamp or section heading can only
+    /// supply a fallback when neither a log nor a dated scan exists.
+    fallback_run_at: Option<DateTime<Utc>>,
+    /// The newest block a scan wrote, from the app or a terminal.
+    scanned_at: Option<DateTime<Utc>>,
     pattern_count: Option<usize>,
 }
 
@@ -3206,8 +3282,8 @@ except ImportError as exc:
     sys.exit(1)
 "#;
 
-fn summarize_kompress_prefetch_failure(log_path: &Path) -> String {
-    let contents = std::fs::read_to_string(log_path).unwrap_or_default();
+fn summarize_kompress_prefetch_failure(log_path: &Path, from: u64) -> String {
+    let contents = crate::log_text_since(log_path, from).unwrap_or_default();
     let lines: Vec<&str> = contents.lines().collect();
     let start = lines.len().saturating_sub(40);
     let tail = lines[start..].join("\n");
@@ -3303,6 +3379,21 @@ fn classify_kompress_prefetch_failure(tail: &str) -> &'static str {
         || t.contains("importerror: dll load failed")
     {
         "missing native dep"
+    // The HF cache sits where Windows cannot reach: path not found (3, RUST-75
+    // `'E:\\'`), no such device (433, an unplugged or unmapped drive), device
+    // not ready (21). The user's HF_HOME; no retry or repair helps.
+    } else if t.contains("winerror 3]") || t.contains("winerror 21]") || t.contains("winerror 433]")
+    {
+        "cache unreachable"
+    // The snapshot has no tokenizer.json, so transformers falls back to a slow
+    // tokenizer ModernBERT does not have. The error's last line blames
+    // sentencepiece/tiktoken, which are not the cause. Wheel 0.45.0's
+    // local-first load raises this instead of downloading, so a partial cache
+    // fails every run (reproduced 2026-12-19).
+    } else if t.contains("couldn't instantiate the backend tokenizer")
+        || t.contains("sentencepiece or tiktoken installed")
+    {
+        "tokenizer missing"
     } else {
         "other"
     }
@@ -3551,6 +3642,21 @@ impl ToolManager {
         }
         if !self.addon_installed(tool_id) {
             return None;
+        }
+        // A signed Windows runtime swap replaces MarkItDown without running
+        // its installer. The opt-in receipt survives with the old version.
+        // Check the actual Windows package so a deferred swap still reports
+        // the previous version and a bundled but unselected addon stays off.
+        if tool_id == "markitdown"
+            && self
+                .runtime
+                .venv_dir
+                .join("Lib/site-packages")
+                .join(format!("markitdown-{MARKITDOWN_PINNED_VERSION}.dist-info"))
+                .join("METADATA")
+                .is_file()
+        {
+            return Some(MARKITDOWN_PINNED_VERSION.to_string());
         }
         self.read_tool_receipt(tool_id)?
             .get("version")?
@@ -3901,14 +4007,25 @@ impl ToolManager {
     }
 
     pub fn headroom_learn_last_run_at(&self, project_path: &str) -> Option<String> {
-        let path = self.headroom_learn_log_path(project_path);
-        if let Ok(modified) = std::fs::metadata(path).and_then(|meta| meta.modified()) {
-            let timestamp: DateTime<Utc> = modified.into();
-            return Some(timestamp.to_rfc3339());
-        }
+        let metadata = self.headroom_learn_metadata(project_path);
+        self.headroom_learn_last_run(project_path, metadata.as_ref())
+    }
 
-        self.headroom_learn_metadata(project_path)
-            .and_then(|metadata| metadata.learned_at)
+    /// The newer of the app's own run log and the block a scan wrote: a scan
+    /// run from a terminal leaves only the block.
+    fn headroom_learn_last_run(
+        &self,
+        project_path: &str,
+        metadata: Option<&HeadroomLearnMetadata>,
+    ) -> Option<String> {
+        let log_run = std::fs::metadata(self.headroom_learn_log_path(project_path))
+            .and_then(|meta| meta.modified())
+            .ok()
+            .map(DateTime::<Utc>::from);
+        log_run
+            .max(metadata.and_then(|m| m.scanned_at))
+            .or_else(|| metadata.and_then(|m| m.fallback_run_at))
+            .map(|timestamp| timestamp.to_rfc3339())
     }
 
     /// Bundled metadata used to populate a `ClaudeCodeProject` row. Reads
@@ -3919,16 +4036,8 @@ impl ToolManager {
         project_path: &str,
     ) -> HeadroomLearnProjectSummary {
         let metadata = self.headroom_learn_metadata(project_path);
-        let log_last_run_at = std::fs::metadata(self.headroom_learn_log_path(project_path))
-            .and_then(|meta| meta.modified())
-            .ok()
-            .map(|m| {
-                let t: DateTime<Utc> = m.into();
-                t.to_rfc3339()
-            });
         HeadroomLearnProjectSummary {
-            last_run_at: log_last_run_at
-                .or_else(|| metadata.as_ref().and_then(|m| m.learned_at.clone())),
+            last_run_at: self.headroom_learn_last_run(project_path, metadata.as_ref()),
             has_persisted_learnings: metadata.is_some(),
             pattern_count: metadata.and_then(|m| m.pattern_count),
         }
@@ -5383,6 +5492,9 @@ impl ToolManager {
     ) -> Result<KompressPrefetchOutcome> {
         rotate_log_if_large(log_path);
         let log_file = open_log_for_append(log_path)?;
+        // This log spans attempts and launches. A previous connection error
+        // in the last 40 lines masks a new tokenizer or drive failure.
+        let from = log_file.metadata().map_or(0, |meta| meta.len());
 
         let mut child = crate::proc::command(python)
             .arg("-c")
@@ -5432,7 +5544,7 @@ impl ToolManager {
             Ok(KompressPrefetchOutcome::Downloaded)
         } else {
             Ok(KompressPrefetchOutcome::Failed {
-                cause: summarize_kompress_prefetch_failure(log_path),
+                cause: summarize_kompress_prefetch_failure(log_path, from),
             })
         }
     }
@@ -5554,10 +5666,17 @@ impl ToolManager {
             .filter_map(|path| read_headroom_learn_metadata_from_path(&path))
             .collect::<Vec<_>>();
         candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.sort_key));
+        let scanned_at = candidates
+            .iter()
+            .filter_map(|candidate| candidate.metadata.scanned_at)
+            .max();
         candidates
             .into_iter()
             .next()
-            .map(|candidate| candidate.metadata)
+            .map(|candidate| HeadroomLearnMetadata {
+                scanned_at,
+                ..candidate.metadata
+            })
     }
 
     fn headroom_learn_memory_paths(&self, project_path: &str) -> Vec<PathBuf> {
@@ -6579,6 +6698,49 @@ impl ToolManager {
     /// `managed_venv_has_pip`, so the next launch treats it as absent and
     /// re-runs this whole function.
     fn create_managed_venv(&self) -> Result<()> {
+        // `venv` keeps an interpreter link that no longer resolves (it skips
+        // any existing symlink), so ensurepip below died with ENOENT on every
+        // attempt (RUST-YX). Dropping the dead links lets it write fresh ones.
+        let bin = self.runtime.venv_dir.join(bin_subdir());
+        // CPython refuses a linked venv or scripts directory. Do not follow
+        // one and delete files outside the venv before it gets that far.
+        if self.runtime.venv_dir.is_symlink() || bin.is_symlink() {
+            bail!(
+                "cannot create a virtualenv through a directory symlink at {}",
+                bin.display()
+            );
+        }
+        for entry in std::fs::read_dir(&bin).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let interpreter = if cfg!(windows) {
+                matches!(name.as_ref(), "python.exe" | "pythonw.exe")
+            } else {
+                matches!(name.as_ref(), "python" | "python3")
+                    || name
+                        .strip_prefix("python3.")
+                        .is_some_and(|s| s.parse::<u16>().is_ok())
+            };
+            if !interpreter || !path.is_symlink() {
+                continue;
+            }
+            let broken = match path.try_exists() {
+                Ok(exists) => !exists,
+                #[cfg(unix)]
+                Err(err) if err.raw_os_error() == Some(libc::ELOOP) => true,
+                Err(_) => false, // e.g. a temporarily inaccessible target
+            };
+            if broken {
+                log::info!(
+                    "[tool_manager] dropping dead venv interpreter link {} -> {:?}",
+                    path.display(),
+                    std::fs::read_link(&path).ok()
+                );
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+
         run_python_command(
             &self.runtime.standalone_python(),
             &[
@@ -6596,6 +6758,19 @@ impl ToolManager {
         // removal fails, the `pip --version` check below still decides.
         if let Err(err) = remove_venv_pip(&self.runtime.managed_python()) {
             log::info!("[tool_manager] could not clear the venv's old pip: {err:#}");
+        }
+
+        // If the link still dangles, the base went away under this install;
+        // say so instead of a bare ENOENT from the spawn below.
+        let python = self.runtime.managed_python();
+        if !python.exists() {
+            bail!(
+                "{} does not resolve after creating the virtualenv (links to {:?}; base \
+                 interpreter present: {})",
+                python.display(),
+                std::fs::read_link(&python).ok(),
+                self.runtime.standalone_python().exists()
+            );
         }
 
         run_python_command(
@@ -8369,6 +8544,7 @@ impl ToolManager {
                     | Some(MCP_METHOD_CLAUDE_CONNECTOR_OFF)
             )
         {
+            crate::client_adapters::refresh_toml_mcp_env(&self.headroom_entrypoint());
             if crate::client_adapters::claude_code_connector_wanted() {
                 // Heals entries registered before the install path set it.
                 pin_claude_mcp_env();
@@ -9180,11 +9356,18 @@ impl ToolManager {
         if !self.markitdown_installed() {
             bail!("markitdown is not installed");
         }
-        self.write_tool_receipt(
-            "markitdown",
-            json!({ "version": MARKITDOWN_PINNED_VERSION, "enabled": enabled }),
-        )?;
-        Ok(())
+        // Toggling does not install a new version. Stamping the current pin
+        // here hides a pending update as soon as the user enables the addon.
+        let path = self.runtime.tools_dir.join("markitdown.json");
+        let bytes = crate::state::read_state_file(&path).context("reading MarkItDown receipt")?;
+        let mut receipt: serde_json::Map<String, Value> =
+            serde_json::from_slice(&bytes).or_else(|err| {
+                log::info!("invalid MarkItDown receipt, leaving it untouched: {err}");
+                crate::client_adapters::backup_if_exists(&path)?;
+                Err(anyhow!(err).context("parsing MarkItDown receipt"))
+            })?;
+        receipt.insert("enabled".into(), json!(enabled));
+        self.write_tool_receipt("markitdown", Value::Object(receipt))
     }
 
     pub fn uninstall_markitdown(&self) -> Result<()> {
@@ -14254,17 +14437,24 @@ fn read_headroom_learn_metadata_from_path(path: &Path) -> Option<HeadroomLearnMe
     let (start, end, _) = headroom_learn_block_bounds(&content)?;
     let block = &content[start..end];
     let pattern_count = count_headroom_learn_patterns(block);
-    let learned_at = parse_headroom_learn_timestamp(block);
     let modified_at = std::fs::metadata(path)
         .ok()
         .and_then(|meta| meta.modified().ok())
         .map(DateTime::<Utc>::from);
+    let learned_at = parse_headroom_learn_timestamp(block, modified_at);
 
+    // Both writers stamp the block. The wheel puts the current run's
+    // sections first, so carried sections cannot date an earlier scan.
+    // A passive write can hide a terminal scan in the same file.
+    let first_section = block.lines().find_map(|line| line.strip_prefix("### "));
+    let passive = first_section.is_some_and(|title| title.starts_with("Learned: "));
+    let scanned_at = learned_at.filter(|_| first_section.is_some() && !passive);
     Some(HeadroomLearnMetadataCandidate {
         metadata: HeadroomLearnMetadata {
-            learned_at: learned_at
-                .map(|timestamp| timestamp.to_rfc3339())
-                .or_else(|| modified_at.map(|timestamp| timestamp.to_rfc3339())),
+            fallback_run_at: learned_at
+                .or(modified_at)
+                .filter(|_| !passive && scanned_at.is_none()),
+            scanned_at,
             pattern_count,
         },
         sort_key: learned_at.or(modified_at),
@@ -14284,29 +14474,30 @@ fn count_headroom_learn_patterns(block: &str) -> Option<usize> {
     }
 }
 
-fn parse_headroom_learn_timestamp(block: &str) -> Option<DateTime<Utc>> {
+fn parse_headroom_learn_timestamp(
+    block: &str,
+    modified_at: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
     const PREFIX: &str = "*Auto-generated by `headroom learn` on ";
 
     block.lines().find_map(|line| {
         let trimmed = line.trim();
         let rest = trimmed.strip_prefix(PREFIX)?;
-        let token: String = rest
-            .chars()
-            .take_while(|ch| ch.is_ascii_digit() || matches!(ch, '-' | ':' | 'T' | 'Z' | '+'))
-            .collect();
-        if token.is_empty() {
-            return None;
+        let token = rest
+            .split(|ch: char| {
+                !ch.is_ascii_digit() && !matches!(ch, '-' | ':' | 'T' | 'Z' | '+' | '.')
+            })
+            .next()?;
+        if let Ok(timestamp) = DateTime::parse_from_rfc3339(token) {
+            return Some(timestamp.to_utc());
         }
 
-        DateTime::parse_from_rfc3339(&token)
-            .map(|timestamp| timestamp.with_timezone(&Utc))
-            .ok()
-            .or_else(|| {
-                NaiveDate::parse_from_str(&token, "%Y-%m-%d")
-                    .ok()
-                    .and_then(|date| date.and_hms_opt(0, 0, 0))
-                    .map(|timestamp| DateTime::<Utc>::from_naive_utc_and_offset(timestamp, Utc))
-            })
+        // Only a bare UTC day needs the file time as a closer estimate.
+        // An edit on the same day cannot improve an explicit timestamp.
+        let date = NaiveDate::parse_from_str(token, "%Y-%m-%d").ok()?;
+        modified_at
+            .filter(|modified| modified.date_naive() == date)
+            .or_else(|| date.and_hms_opt(0, 0, 0).map(|time| time.and_utc()))
     })
 }
 
@@ -18928,6 +19119,76 @@ with open(_p, encoding="utf-8") as _f:
         assert!(String::from_utf8_lossy(&out.stderr).contains("Application Control"));
     }
 
+    /// Windows-only by default, so "1" arms it on this machine: every run that
+    /// brings no RunOptions gets arena shrinkage, one that brings its own keeps
+    /// them, a session with the arena off gets none (it would fail the run), and
+    /// "0" leaves onnxruntime untouched.
+    #[test]
+    fn ort_arena_shrink_behaves_against_the_installed_wheel() {
+        let python =
+            ManagedRuntime::bootstrap_root(&crate::storage::app_data_dir()).managed_python();
+        if !python.exists() || !installed_wheel_is_pinned(&python) {
+            eprintln!("skipping: no managed runtime on the {HEADROOM_PINNED_VERSION} pin");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("sitecustomize.py"), super::SITECUSTOMIZE_PY).unwrap();
+        // An opset-13 Identity model, x -> y, float[1].
+        let probe = r#"
+import base64, numpy as np, onnxruntime as ort
+model = base64.b64decode("CAg6NwoQCgF4EgF5IghJZGVudGl0eRIBZ1oPCgF4EgoKCAgBEgQKAggBYg8KAXkSCgoICAESBAoCCAFCBAoAEA0=")
+seen = []
+class Wrap:
+    def __init__(self, inner):
+        self.inner = inner
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+    def run(self, names, feed, options):
+        try:
+            seen.append(options and options.get_run_config_entry("memory.enable_memory_arena_shrinkage"))
+        except RuntimeError:  # a RunOptions without the key
+            seen.append("")
+        return self.inner.run(names, feed, options)
+def session(arena):
+    so = ort.SessionOptions()
+    so.enable_cpu_mem_arena = arena
+    s = ort.InferenceSession(model, so, providers=["CPUExecutionProvider"])
+    s._sess = Wrap(s._sess)
+    return s
+s, no_arena = session(True), session(False)
+x = {"x": np.array([2.0], dtype=np.float32)}
+print(ort.InferenceSession.run.__name__, s.run(None, x)[0][0], s.run(None, x, ort.RunOptions())[0][0], no_arena.run(None, x)[0][0], seen)
+"#;
+        let run = |flag: &str| {
+            crate::proc::command(&python)
+                .args(["-c", probe])
+                .env("PYTHONPATH", dir.path())
+                .env("HEADROOM_ORT_ARENA_SHRINK", flag)
+                .output()
+                .expect("run probe")
+        };
+        let on = run("1");
+        assert!(
+            on.status.success(),
+            "{}",
+            String::from_utf8_lossy(&on.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&on.stdout).trim(),
+            "_hd_oas_run 2.0 2.0 2.0 ['cpu:0', '', None]"
+        );
+        let off = run("0");
+        assert!(
+            off.status.success(),
+            "{}",
+            String::from_utf8_lossy(&off.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&off.stdout).trim(),
+            "run 2.0 2.0 2.0 [None, '', None]"
+        );
+    }
+
     #[test]
     fn sitecustomize_vendors_output_warmup() {
         // An install with no seeded baseline learns one from its first unshaped
@@ -19842,6 +20103,30 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
             ),
             "permission denied"
         );
+        // RUST-75 on 0.9.72 and 0.9.62, verbatim: HF cache on a missing drive.
+        for tail in [
+            "OSError: [WinError 433] Un p\u{e9}riph\u{e9}rique qui n\u{2019}existe pas a \u{e9}t\u{e9} \
+             sp\u{e9}cifi\u{e9}: 'D:\\\\projet-todo\\\\models\\\\huggingface\\\\hub'",
+            "FileNotFoundError: [WinError 3] \u{c9c0}\u{c815}\u{b41c} \u{acbd}\u{b85c}: 'E:\\\\'",
+        ] {
+            assert_eq!(
+                classify_kompress_prefetch_failure(tail),
+                "cache unreachable"
+            );
+        }
+        assert_ne!(
+            classify_kompress_prefetch_failure("OSError: [WinError 32] in use"),
+            "cache unreachable"
+        );
+        // RUST-75: the last line of transformers' multi-line ValueError.
+        assert_eq!(
+            classify_kompress_prefetch_failure(
+                "ValueError: Couldn't instantiate the backend tokenizer from one of: \n\
+                 You need to have sentencepiece or tiktoken installed to convert a slow \
+                 tokenizer to a fast one."
+            ),
+            "tokenizer missing"
+        );
         assert_eq!(
             classify_kompress_prefetch_failure("ValueError: something unexpected"),
             "other"
@@ -19879,6 +20164,29 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
     }
 
     #[test]
+    #[cfg(unix)] // fake prefetch subprocess
+    fn kompress_prefetch_classifies_only_the_current_attempt() {
+        let (root, runtime, manager) = seed_test_runtime("kompress-retry-log");
+        let log = root.join("kompress-prefetch.log");
+        fs::write(&log, "ONNX load failed: ConnectionError\n").unwrap();
+        let python = runtime.managed_python();
+        write_executable(
+            &python,
+            "#!/bin/sh\necho 'You need sentencepiece or tiktoken installed' >&2\nexit 1\n",
+        );
+        let super::KompressPrefetchOutcome::Failed { cause } =
+            manager.run_kompress_prefetch_once(&python, &log).unwrap()
+        else {
+            panic!("expected failed prefetch");
+        };
+        assert_eq!(
+            cause,
+            "[tokenizer missing] You need sentencepiece or tiktoken installed"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn summarize_kompress_prefetch_failure_uses_last_meaningful_line() {
         let dir = std::env::temp_dir().join(format!(
             "kompress-prefetch-test-{}",
@@ -19895,7 +20203,7 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
         )
         .unwrap();
 
-        let cause = summarize_kompress_prefetch_failure(&log);
+        let cause = summarize_kompress_prefetch_failure(&log, 0);
         assert_eq!(cause, "[network] ConnectionError: Max retries exceeded");
 
         fs::remove_dir_all(&dir).ok();
@@ -19903,7 +20211,7 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
 
     #[test]
     fn summarize_kompress_prefetch_failure_handles_missing_log() {
-        let cause = summarize_kompress_prefetch_failure(&PathBuf::from("/no/such/prefetch.log"));
+        let cause = summarize_kompress_prefetch_failure(&PathBuf::from("/no/such/prefetch.log"), 0);
         assert_eq!(cause, "[no output] (no output in kompress-prefetch.log)");
     }
 
@@ -20345,7 +20653,7 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
         )
         .unwrap();
 
-        let cause = summarize_kompress_prefetch_failure(&log);
+        let cause = summarize_kompress_prefetch_failure(&log, 0);
         // Category still comes from the last line, so the fingerprint is stable.
         assert!(
             cause.starts_with("[missing native dep] OSError: [WinError 126]"),
@@ -20372,7 +20680,7 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
              import torch failed: OSError: [WinError 1114] y. Error loading \"C:\\venv\\torch\\lib\\c10.dll\"\n",
         )
         .unwrap();
-        let cause = summarize_kompress_prefetch_failure(&log);
+        let cause = summarize_kompress_prefetch_failure(&log, 0);
         assert!(
             cause.starts_with("[missing native dep] import torch failed: OSError: [WinError 1114]"),
             "{cause}"
@@ -20390,7 +20698,7 @@ print('output_warmup' in sitecustomize._hd_bound, sorted({a for a, _ in first}),
         )
         .unwrap();
         assert_eq!(
-            summarize_kompress_prefetch_failure(&log),
+            summarize_kompress_prefetch_failure(&log, 0),
             "[other] import onnxruntime failed: ModuleNotFoundError: No module named 'onnxruntime'"
         );
     }
@@ -24216,7 +24524,7 @@ time.sleep(30)
 <!-- headroom:learn:end -->
 "#;
 
-        let timestamp = super::parse_headroom_learn_timestamp(block).expect("timestamp");
+        let timestamp = super::parse_headroom_learn_timestamp(block, None).expect("timestamp");
 
         assert_eq!(timestamp.to_rfc3339(), "2026-03-26T00:00:00+00:00");
     }
@@ -24266,7 +24574,7 @@ Plain text without a dash
 <!-- headroom:learn:end -->
 "#;
 
-        assert!(super::parse_headroom_learn_timestamp(block).is_none());
+        assert!(super::parse_headroom_learn_timestamp(block, None).is_none());
     }
 
     #[test]
@@ -24278,7 +24586,7 @@ Plain text without a dash
 <!-- headroom:learn:end -->
 "#;
 
-        let timestamp = super::parse_headroom_learn_timestamp(block).expect("timestamp");
+        let timestamp = super::parse_headroom_learn_timestamp(block, None).expect("timestamp");
 
         assert_eq!(timestamp.to_rfc3339(), "2026-03-26T14:30:00+00:00");
     }
@@ -24525,7 +24833,7 @@ Always run the linter first.
 <!-- headroom:learn:end -->
 "#;
 
-        assert!(super::parse_headroom_learn_timestamp(block).is_none());
+        assert!(super::parse_headroom_learn_timestamp(block, None).is_none());
     }
 
     #[test]
@@ -24603,6 +24911,118 @@ Always run the linter first.
     }
 
     #[test]
+    fn last_learn_run_counts_terminal_scans_but_not_passive_learning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = ToolManager::new(ManagedRuntime::bootstrap_root(dir.path()));
+        let project = dir.path().join("my-project");
+        fs::create_dir_all(&project).expect("create project");
+        let project_path = project.to_str().expect("utf-8 path").to_string();
+        let log = manager.headroom_learn_log_path(&project_path);
+        fs::create_dir_all(log.parent().expect("logs dir")).expect("create logs dir");
+
+        let at = |raw: &str| DateTime::parse_from_rfc3339(raw).expect("time").to_utc();
+        let write = |path: &std::path::Path, body: &str, time: &str| {
+            fs::write(path, body).expect("write file");
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|file| file.set_modified(at(time).into()))
+                .expect("set file time");
+        };
+        let block = |stamp: &str, first_section: &str| {
+            format!(
+                "<!-- headroom:learn:start -->\n## Headroom Learned Patterns\n\
+                 *Auto-generated by `headroom learn` on {stamp} - do not edit manually*\n\n\
+                 ### {first_section}\n- One\n\n### Large Files\n- Two\n\n\
+                 <!-- headroom:learn:end -->\n"
+            )
+        };
+        let last_run = || {
+            let last_run = manager.headroom_learn_last_run_at(&project_path);
+            assert_eq!(
+                manager
+                    .headroom_learn_project_summary(&project_path)
+                    .last_run_at,
+                last_run,
+                "the project list and the learn status must agree"
+            );
+            last_run.map(|raw| at(&raw))
+        };
+        let local = project.join("CLAUDE.local.md");
+        assert_eq!(last_run(), None);
+
+        // A passive block alone carries a date but no evidence of a scan.
+        write(
+            &local,
+            &block("2026-12-27", "Learned: environment"),
+            "2026-12-27T08:00:00Z",
+        );
+        assert_eq!(last_run(), None);
+        assert!(
+            manager
+                .headroom_learn_project_summary(&project_path)
+                .has_persisted_learnings
+        );
+
+        // A newer passive block must not obscure a scan in another file.
+        write(
+            &project.join("CLAUDE.md"),
+            &block("2026-12-20", "Commands"),
+            "2026-12-20T10:00:00Z",
+        );
+        assert_eq!(last_run(), Some(at("2026-12-20T10:00:00Z")));
+
+        // A terminal scan of a project the app never scanned.
+        write(
+            &local,
+            &block("2026-12-24", "Commands"),
+            "2026-12-24T17:05:00Z",
+        );
+        assert_eq!(last_run(), Some(at("2026-12-24T17:05:00Z")));
+
+        // The app's own scan from three days or a few hours earlier is older.
+        for app_scan in ["2026-12-21T09:00:00Z", "2026-12-24T09:00:00Z"] {
+            write(&log, "", app_scan);
+            assert_eq!(last_run(), Some(at("2026-12-24T17:05:00Z")));
+        }
+
+        // A later edit must not move an explicit scan time past the app log.
+        write(
+            &local,
+            &block("2026-12-24T08:00:00Z", "Commands"),
+            "2026-12-24T17:05:00Z",
+        );
+        assert_eq!(last_run(), Some(at("2026-12-24T09:00:00Z")));
+        write(
+            &local,
+            &block("2026-12-24T12:00:00.500+02:00", "Commands"),
+            "2026-12-24T17:05:00Z",
+        );
+        assert_eq!(last_run(), Some(at("2026-12-24T10:00:00.500Z")));
+
+        // Editing the file on a later day is not a scan.
+        write(
+            &local,
+            &block("2026-12-24", "Commands"),
+            "2026-12-26T08:00:00Z",
+        );
+        write(&log, "", "2026-12-21T09:00:00Z");
+        assert_eq!(last_run(), Some(at("2026-12-24T00:00:00Z")));
+
+        // The app's own scan is the newer one.
+        write(&log, "", "2026-12-25T10:00:00Z");
+        assert_eq!(last_run(), Some(at("2026-12-25T10:00:00Z")));
+
+        // Passive learning stamps the block too, but nobody ran a scan.
+        write(
+            &local,
+            &block("2026-12-27", "Learned: environment"),
+            "2026-12-27T08:00:00Z",
+        );
+        assert_eq!(last_run(), Some(at("2026-12-25T10:00:00Z")));
+    }
+
+    #[test]
     fn read_headroom_learn_metadata_from_path_falls_back_to_file_metadata() {
         let root = unique_temp_dir("headroom-learn-metadata");
         fs::create_dir_all(&root).expect("create root");
@@ -24621,7 +25041,7 @@ Always run the linter first.
         let metadata = read_headroom_learn_metadata_from_path(&memory).expect("metadata");
 
         assert_eq!(metadata.metadata.pattern_count, Some(2));
-        assert!(metadata.metadata.learned_at.is_some());
+        assert!(metadata.metadata.fallback_run_at.is_some());
         assert!(metadata.sort_key.is_some());
 
         let _ = fs::remove_dir_all(root);
@@ -25282,6 +25702,51 @@ Always run the linter first.
     }
 
     #[test]
+    #[cfg(unix)]
+    fn create_managed_venv_leaves_unrelated_and_external_links_alone() {
+        use std::os::unix::fs::symlink;
+        let (root, runtime, manager) = seed_test_runtime("venv-link-scope");
+        let bin = runtime.venv_dir.join("bin");
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let external = outside.join("python3");
+        symlink("offline", &external).unwrap();
+        symlink(&outside, &bin).unwrap();
+        // No base interpreter: only the cleanup before spawning it can write.
+        assert!(manager.create_managed_venv().is_err());
+        assert!(external.is_symlink());
+        fs::remove_file(&bin).unwrap();
+        fs::create_dir(&bin).unwrap();
+        let tool = bin.join("python-config");
+        symlink("offline", &tool).unwrap();
+        let looping = bin.join("python3");
+        symlink("python3", &looping).unwrap();
+        assert!(manager.create_managed_venv().is_err());
+        assert!(tool.is_symlink());
+        assert!(!looping.is_symlink());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)] // exercises a fake shell-script binary; Windows cannot exec it
+    fn create_managed_venv_replaces_a_dead_interpreter_link() {
+        let (_root, runtime, manager) = seed_test_runtime("venv-dead-link");
+        // Like real venv: `ln -s` refuses to replace an existing (even dead) link.
+        write_executable(
+            &runtime.standalone_python(),
+            "#!/bin/sh\nif [ \"$1 $2\" = \"-m venv\" ]; then ln -s \"$0\" \"$4/bin/python3\"; fi\nexit 0\n",
+        );
+        let python = runtime.managed_python();
+        fs::create_dir_all(python.parent().unwrap()).expect("venv bin");
+        std::os::unix::fs::symlink("/nonexistent/python3", &python).expect("dead link");
+
+        manager
+            .create_managed_venv()
+            .expect("the dead link is replaced, so ensurepip can start");
+        assert!(python.exists(), "venv python resolves again");
+    }
+
+    #[test]
     #[cfg(unix)] // exercises a fake shell-script binary; Windows cannot exec it
     fn create_managed_venv_runs_ensurepip_as_its_own_step() {
         let (root, runtime, manager) = seed_test_runtime("venv-ensurepip-split");
@@ -25725,6 +26190,50 @@ Always run the linter first.
             .into_iter()
             .find(|tool| tool.id == id)
             .expect("tool in manifest")
+    }
+
+    #[test]
+    fn bundled_markitdown_upgrade_supersedes_the_old_opt_in_receipt() {
+        let (root, runtime, manager) = seed_test_runtime("markitdown-bundle");
+        write_executable(&manager.markitdown_entrypoint(), "");
+        let receipt = runtime.tools_dir.join("markitdown.json");
+        fs::write(&receipt, br#"{"version":"0.1.9","enabled":true}"#).unwrap();
+        assert!(listed_tool(&manager, "markitdown").update_available);
+        let package = runtime.venv_dir.join(format!(
+            "Lib/site-packages/markitdown-{MARKITDOWN_PINNED_VERSION}.dist-info"
+        ));
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("METADATA"), "Name: markitdown").unwrap();
+        let updated = listed_tool(&manager, "markitdown");
+        assert_eq!(updated.version, MARKITDOWN_PINNED_VERSION);
+        assert!(!updated.update_available);
+        fs::remove_file(receipt).unwrap();
+        assert_eq!(manager.installed_addon_version("markitdown"), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn enabling_markitdown_keeps_the_installed_version_and_pending_update() {
+        let (root, runtime, manager) = seed_test_runtime("markitdown-toggle");
+        write_executable(&manager.markitdown_entrypoint(), "");
+        let receipt = runtime.tools_dir.join("markitdown.json");
+        fs::write(
+            &receipt,
+            br#"{"version":"0.1.9","enabled":false,"extra":42}"#,
+        )
+        .unwrap();
+        manager.set_markitdown_enabled(true).unwrap();
+        let tool = listed_tool(&manager, "markitdown");
+        assert_eq!(tool.version, "0.1.9");
+        assert!(tool.enabled && tool.update_available);
+        assert_eq!(
+            manager.read_tool_receipt("markitdown").unwrap()["extra"],
+            42
+        );
+        fs::write(&receipt, b"{").unwrap();
+        assert!(manager.set_markitdown_enabled(false).is_err());
+        assert_eq!(fs::read(&receipt).unwrap(), b"{");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -112,7 +112,8 @@ export function OptimizePanel({
   const claudeDisabled = applied === null || claudeCount === 0;
   const memoryDisabled = applied === null || memoryCount === 0;
 
-  if (neverScanned) {
+  // Passive learning can populate either file before the first scan.
+  if (neverScanned && !loadError && claudeCount === 0 && memoryCount === 0) {
     return (
       <span className="optimize-panel__pills">
         <button type="button" className="optimize-panel__pill optimize-panel__pill--empty" disabled>
