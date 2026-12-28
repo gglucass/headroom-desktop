@@ -11134,11 +11134,11 @@ fn finish_headroom_learn_run(
         stdout,
         stderr
     );
-    if let Some(parent) = log_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    // The log's mtime is also the project's last-run timestamp. Publish the
+    // new timestamp only with a complete log, even on a full disk.
+    if let Err(err) = client_adapters::atomic_write(&log_path, log_content.as_bytes()) {
+        log::info!("Could not save headroom learn log: {err}");
     }
-    // direct-write: Headroom's own per-run learn log, overwritten each run
-    let _ = std::fs::write(log_path, log_content);
 
     HeadroomLearnRunResult {
         success,
@@ -18921,6 +18921,25 @@ Some unrelated content.
                 stderr: Vec::new(),
             }),
         )
+    }
+
+    #[test]
+    fn learn_publishes_a_new_log_without_truncating_the_previous_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::new_in(dir.path().into()).unwrap();
+        let log = state.tool_manager.headroom_learn_log_path("codex");
+        let previous = dir.path().join("previous.log");
+        assert!(fake_learn_run(&state, "first scan", 0).success);
+        // Keep a reference to the original file across replacement. A
+        // truncate-in-place would change this file as well.
+        std::fs::hard_link(&log, &previous).unwrap();
+        assert!(fake_learn_run(&state, "second scan", 0).success);
+        assert!(std::fs::read_to_string(&previous)
+            .unwrap()
+            .contains("first scan"));
+        assert!(std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("second scan"));
     }
 
     #[test]
