@@ -20,16 +20,26 @@ rust() {
   # `cargo audit` prints them as unnecessary ignores when that happens.
   # RUSTSEC-2026-0724 (zbus: a message with an unknown header field ends the
   # program's D-Bus connection; denial of service, Linux only) names only
-  # >=6.9.0 as fixed, but 5.19.1, the copy we compile, carries the same fix.
+  # >=6.9.0 as fixed, but 5.19.1 and up in 5.x carry the same fix, and we
+  # compile 5.19.2.
   # Its users are notify-rust (notifications) and tauri-plugin-single-instance,
   # whose 2.4.1 and latest 2.5.5 both need ^5.9, so 6.x does not resolve. The
   # lock's other copy, 4.4.0, is never compiled: it belongs to secret-service,
   # a keyring backend we do not enable. Drop once the advisory lists 5.19.1
   # and a keyring bump takes 4.4.0 out of the lock.
+  # RUSTSEC-2026-0740 (zbus) and RUSTSEC-2026-0741 (zvariant): one message can
+  # end the D-Bus connection, use up memory or cause a panic; denial of service
+  # only. The copies we compile, zbus 5.19.2 and zvariant 5.15.2, are the fixed
+  # ones. What still trips the audit is that same never-compiled zbus 4.4.0 and
+  # its zvariant 4.2.0: secret-service 4.0.0 caps both, and 4.x has no fixed
+  # release. `cargo tree -i zbus@4.4.0` prints nothing on any target we ship.
+  # Drop with the keyring bump that takes them out of the lock.
   cargo audit --file src-tauri/Cargo.lock \
     --ignore RUSTSEC-2026-0194 \
     --ignore RUSTSEC-2026-0195 \
-    --ignore RUSTSEC-2026-0724
+    --ignore RUSTSEC-2026-0724 \
+    --ignore RUSTSEC-2026-0740 \
+    --ignore RUSTSEC-2026-0741
 }
 
 npm() {
