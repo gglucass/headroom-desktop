@@ -862,14 +862,14 @@ fn os_panic_fingerprint(
 pub(crate) fn tag_panics_with_their_location() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        sentry::with_scope(
-            |scope| {
-                if let Some(at) = info.location() {
-                    scope.set_tag("panic_at", at);
-                }
-            },
-            || report(info),
-        )
+        let Some(at) = info.location() else {
+            return report(info);
+        };
+        // A worker's first Sentry call clones the main hub's top scope. Keep
+        // the tag off that hub even while the panic handler flushes.
+        let panic_hub = sentry::Hub::new_from_top(sentry::Hub::current());
+        panic_hub.configure_scope(|scope| scope.set_tag("panic_at", at));
+        sentry::Hub::run(std::sync::Arc::new(panic_hub), || report(info));
     }));
 }
 
@@ -1750,17 +1750,34 @@ mod tests {
             Some(Arc::new(client)),
             Arc::new(Default::default()),
         ));
+        // Simulate a worker initializing from the main hub during capture.
+        // Sentry keeps that snapshot for the lifetime of the worker.
+        let main = Arc::downgrade(&hub);
+        let (send, receive) = std::sync::mpsc::channel();
+        hub.configure_scope(|scope| {
+            scope.add_event_processor(move |event| {
+                if event.level == sentry::Level::Fatal {
+                    if let Some(main) = main.upgrade() {
+                        let _ = send.send(sentry::Hub::new_from_top(main));
+                    }
+                }
+                Some(event)
+            });
+        });
         super::tag_panics_with_their_location();
         sentry::Hub::run(hub, || {
             let _ = std::panic::catch_unwind(|| panic!("poisoned"));
             // The tag is that panic's own, not left on the thread's scope.
             sentry::capture_message("later", sentry::Level::Error);
         });
+        let worker = receive.try_recv().expect("worker hub");
+        worker.capture_message("worker", sentry::Level::Error);
         let events = recorder.0.lock().unwrap();
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3);
         let at = events[0].tags.get("panic_at").expect("panic_at tag");
         assert!(at.contains("logging.rs:"), "{at}");
         assert!(!events[1].tags.contains_key("panic_at"));
+        assert!(!events[2].tags.contains_key("panic_at"));
     }
 
     #[test]
