@@ -825,11 +825,14 @@ pub(crate) fn sanitize_event(
     if environmental || warning_repeat(&event) {
         return None;
     }
+    attach_sentry_user(&mut event);
+    // The fingerprint copies the panic's context, which can include a home
+    // path. Derive it only from the scrubbed exception.
+    let mut event = scrub_event(event);
     if let Some(key) = os_panic_fingerprint(&event) {
         event.fingerprint = key.to_vec().into();
     }
-    attach_sentry_user(&mut event);
-    Some(scrub_event(event))
+    Some(event)
 }
 
 /// Group a panic on an `io::Error` by its OS code. Its Debug text quotes the
@@ -839,9 +842,13 @@ pub(crate) fn sanitize_event(
 fn os_panic_fingerprint(
     event: &sentry::protocol::Event<'static>,
 ) -> Option<[std::borrow::Cow<'static, str>; 2]> {
-    let text = event.exception.values.first()?.value.as_deref()?;
+    let exception = event.exception.values.first()?;
+    if exception.ty != "panic" {
+        return None;
+    }
+    let text = exception.value.as_deref()?;
     let (head, rest) = text.split_once("Os { code: ")?;
-    let code = rest.split(',').next()?.trim();
+    let code = rest.split_once(',')?.0.trim().parse::<i32>().ok()?;
     Some([
         format!("panic: {}", head.trim()).into(),
         format!("os error {code}").into(),
@@ -1754,6 +1761,31 @@ mod tests {
         let at = events[0].tags.get("panic_at").expect("panic_at tag");
         assert!(at.contains("logging.rs:"), "{at}");
         assert!(!events[1].tags.contains_key("panic_at"));
+    }
+
+    #[test]
+    fn os_panic_fingerprint_uses_only_scrubbed_panic_context_and_a_numeric_code() {
+        let _home_lock = crate::test_env_lock::lock_home();
+        let home = dirs::home_dir().unwrap();
+        let key = |ty: &str, code: &str| {
+            let event = sentry::protocol::Event {
+                exception: vec![sentry::protocol::Exception {
+                    ty: ty.into(),
+                    value: Some(format!(
+                        "opening {}/settings: Os {{ code: {code}, kind: NotFound, message: \"missing\" }}",
+                        home.display()
+                    )),
+                    ..Default::default()
+                }]
+                .into(),
+                level: sentry::Level::Fatal,
+                ..Default::default()
+            };
+            super::sanitize_event(event).unwrap().fingerprint.join("|")
+        };
+        assert_eq!(key("panic", "2"), "panic: opening ~/settings:|os error 2");
+        assert_eq!(key("panic", "unknown"), "{{ default }}");
+        assert_eq!(key("Other", "2"), "{{ default }}");
     }
 
     #[test]
