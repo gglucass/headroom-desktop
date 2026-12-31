@@ -19582,6 +19582,34 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDe
     }
 
     #[test]
+    fn refreshes_that_share_agents_md_use_the_user_file_log_level() {
+        // Bootstrap and launch can hit the same inaccessible AGENTS.md.
+        // Check the wiring as well as the classifier below, without starting Tauri.
+        for (source, message) in [
+            (
+                include_str!("lib.rs"),
+                "RTK integrations failed after start_bootstrap thread",
+            ),
+            (
+                include_str!("state.rs"),
+                "RTK integrations failed during warm_runtime_on_launch",
+            ),
+            (
+                include_str!("state.rs"),
+                "markitdown hook refresh failed during warm_runtime_on_launch",
+            ),
+            (include_str!("tool_manager.rs"), "Codex skill nudge failed"),
+        ] {
+            let (before, _) = source.split_once(message).expect(message);
+            let (_, record) = before.rsplit_once("log::").expect(message);
+            assert!(
+                record.contains("user_file_failure_level(&err)"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
     fn user_file_denials_are_local_but_other_failures_warn() {
         use super::user_file_failure_level as level;
         let error =

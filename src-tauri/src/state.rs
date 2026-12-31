@@ -884,7 +884,11 @@ impl AppState {
                 &self.tool_manager.legacy_markitdown_shim_paths(),
                 &self.tool_manager.managed_python(),
             ) {
-                log::warn!("markitdown hook refresh failed during warm_runtime_on_launch: {err:#}");
+                // This refresh also reads Codex's AGENTS.md and Claude's hooks.
+                log::log!(
+                    crate::client_adapters::user_file_failure_level(&err),
+                    "markitdown hook refresh failed during warm_runtime_on_launch: {err:#}"
+                );
             }
         }
         self.tool_manager.ensure_codex_skill_nudges();
