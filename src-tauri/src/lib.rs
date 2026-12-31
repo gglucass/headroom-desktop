@@ -2977,9 +2977,10 @@ fn is_network_download_signal(text: &str) -> bool {
         "bad gateway",
         "service unavailable",
         "error sending request",
-        "could not fetch url",  // pip: an index/find-links fetch died
-        "http error",           // pip: a 4xx/5xx on a listed file (RUST-6S: a proxy's 403)
-        "max retries exceeded", // urllib3 inside pip
+        "reading download body", // our own download cut mid-transfer (RUST-GV)
+        "could not fetch url",   // pip: an index/find-links fetch died
+        "http error",            // pip: a 4xx/5xx on a listed file (RUST-6S: a proxy's 403)
+        "max retries exceeded",  // urllib3 inside pip
         "operation timed out",
         "connection timed out",
         "timed out",
@@ -19236,6 +19237,8 @@ Some unrelated content.
             "tcp connect error: Connection refused (os error 61)",
             "dns error: failed to lookup address information",
             "operation timed out",
+            "reading download body: request or response body error: error reading a body from \
+             connection: peer closed connection without sending TLS close_notify",
             "  ERROR: HTTP error 403 while getting https://files.pythonhosted.org/x.whl",
         ] {
             assert!(is_network_download_signal(sample), "should match: {sample}");

@@ -14275,11 +14275,20 @@ where
     let mut last_err = anyhow::anyhow!("no attempts made");
     let _ = std::fs::remove_file(&tmp_path);
     let mut keep_partial = false;
+    // RUST-GV on 0.9.73: a network that cuts every transfer ran out of attempts
+    // while each one still moved the file forward. A cut that gained this much
+    // on the furthest byte so far counts as the first failure again, so the
+    // retries are bounded by the file's size.
+    const MIN_GAIN: u64 = 1024 * 1024;
+    // Downloads hold a process-wide lock, so real waits add up in the tests.
+    const BACKOFF: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 1000 });
+    let mut furthest: u64 = 0;
+    let mut attempt = 0;
 
-    for attempt in 0..MAX_ATTEMPTS {
+    while attempt < MAX_ATTEMPTS {
         if attempt > 0 {
             // 2s, 4s, 8s, 16s between attempts.
-            std::thread::sleep(Duration::from_secs(1u64 << attempt));
+            std::thread::sleep(BACKOFF * (1 << attempt));
         }
         // RUST-GV: a network that drops long transfers (10054, EOF, TLS
         // decrypt errors) failed all five restarts from zero, so a body cut
@@ -14400,7 +14409,14 @@ where
         match result {
             Ok(()) => return Ok(()),
             Err(e) => {
-                if !keep_partial {
+                attempt += 1;
+                if keep_partial {
+                    let reached = std::fs::metadata(&tmp_path).map_or(0, |m| m.len());
+                    if reached >= furthest + MIN_GAIN {
+                        furthest = reached;
+                        attempt = 1;
+                    }
+                } else {
                     let _ = std::fs::remove_file(&tmp_path);
                 }
                 last_err = e;
@@ -27127,6 +27143,58 @@ Always run the linter first.
             ],
             [None, Some("bytes=4-")],
         );
+    }
+
+    /// RUST-GV: cut on every request, but each one gains a megabyte, so it
+    /// outlasts the five attempts a stuck download gets.
+    #[test]
+    fn a_download_that_keeps_moving_forward_outlasts_the_attempt_limit() {
+        use std::io::{BufRead, Write};
+        const PIECE: usize = 1024 * 1024;
+        const PIECES: usize = 6;
+
+        let body: Vec<u8> = (0..PIECE * PIECES).map(|i| (i / 7) as u8).collect();
+        let sha = super::sha256_bytes(&body);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let served = body.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.expect("accept");
+                let from = std::io::BufReader::new(&stream)
+                    .lines()
+                    .map(|line| line.expect("request header"))
+                    .take_while(|line| !line.is_empty())
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("range: bytes=")
+                            .and_then(|range| range.trim_end_matches('-').parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let total = served.len();
+                write!(
+                    stream,
+                    "HTTP/1.1 {}\r\ncontent-length: {}\r\ncontent-range: bytes {from}-{}/{total}\r\nconnection: close\r\n\r\n",
+                    if from > 0 { "206 Partial Content" } else { "200 OK" },
+                    total - from,
+                    total - 1,
+                )
+                .expect("head");
+                stream
+                    .write_all(&served[from..total.min(from + PIECE)])
+                    .expect("piece");
+            }
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("python.tar.gz");
+        super::download_to_path_with_progress(
+            &format!("http://127.0.0.1:{port}/python.tar.gz"),
+            &dest,
+            Some(&sha),
+            |_, _| {},
+        )
+        .expect("a download that keeps gaining finishes");
+        assert!(fs::read(&dest).expect("read") == body);
     }
 
     #[test]
