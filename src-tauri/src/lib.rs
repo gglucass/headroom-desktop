@@ -8517,6 +8517,8 @@ pub fn run() {
         },
     ));
 
+    logging::tag_panics_with_their_location();
+
     // Before the logger: the guard idles beside the app for its whole life.
     handle_crash_guard_flag();
 
