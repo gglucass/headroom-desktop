@@ -409,6 +409,17 @@ pub fn is_permission_denied(err: &anyhow::Error) -> bool {
         .any(|code| PERMISSION_DENIED_OS_ERRORS.contains(code))
 }
 
+/// Log level for a failed best-effort edit of a user's own file. One the OS
+/// will not let us open or replace is no change of ours to fix, so it stays in
+/// the local log; Sentry gets every other failure.
+pub fn user_file_failure_level(err: &anyhow::Error) -> log::Level {
+    if is_permission_denied(err) {
+        log::Level::Info
+    } else {
+        log::Level::Warn
+    }
+}
+
 /// Raw OS codes for a full disk. ErrorKind::StorageFull isn't stable, so match
 /// the platform's codes: ENOSPC (28) on macOS/Linux; ERROR_HANDLE_DISK_FULL (39)
 /// and ERROR_DISK_FULL (112) on Windows.
@@ -9859,14 +9870,6 @@ fn claude_remote_control_hook_command(phase: &str) -> String {
     )
 }
 
-fn remote_control_hook_failure_level(err: &anyhow::Error) -> log::Level {
-    if is_permission_denied(err) {
-        log::Level::Info
-    } else {
-        log::Level::Warn
-    }
-}
-
 /// Remove the script, and the command file only when it is ours: a user's own
 /// ~/.claude/commands/remote-control.md is never touched.
 fn remove_claude_remote_control_command() -> Result<()> {
@@ -9889,7 +9892,7 @@ fn remove_claude_remote_control_command() -> Result<()> {
             // no change of ours to fix, and the file stays untouched: local
             // log only.
             log::log!(
-                remote_control_hook_failure_level(&err),
+                user_file_failure_level(&err),
                 "removing the Remote Control hooks failed: {err:#}"
             );
             hooks_removed = false;
@@ -11253,7 +11256,14 @@ fn dedupe_shell_targets(paths: Vec<PathBuf>) -> Vec<PathBuf> {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         if logged.insert(path.clone()) {
-                            log::warn!("skipping shell profile {}: {err}", path.display());
+                            // Denied is the skip working as designed (RUST-TT,
+                            // TV, ZJ); routing lives in the clients' own config.
+                            let err = anyhow::Error::new(err);
+                            log::log!(
+                                user_file_failure_level(&err),
+                                "skipping shell profile {}: {err}",
+                                path.display()
+                            );
                         }
                         false
                     }
@@ -19572,8 +19582,36 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDe
     }
 
     #[test]
-    fn remote_control_hook_denials_are_local_but_other_failures_warn() {
-        use super::remote_control_hook_failure_level as level;
+    fn refreshes_that_share_agents_md_use_the_user_file_log_level() {
+        // Bootstrap and launch can hit the same inaccessible AGENTS.md.
+        // Check the wiring as well as the classifier below, without starting Tauri.
+        for (source, message) in [
+            (
+                include_str!("lib.rs"),
+                "RTK integrations failed after start_bootstrap thread",
+            ),
+            (
+                include_str!("state.rs"),
+                "RTK integrations failed during warm_runtime_on_launch",
+            ),
+            (
+                include_str!("state.rs"),
+                "markitdown hook refresh failed during warm_runtime_on_launch",
+            ),
+            (include_str!("tool_manager.rs"), "Codex skill nudge failed"),
+        ] {
+            let (before, _) = source.split_once(message).expect(message);
+            let (_, record) = before.rsplit_once("log::").expect(message);
+            assert!(
+                record.contains("user_file_failure_level(&err)"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_file_denials_are_local_but_other_failures_warn() {
+        use super::user_file_failure_level as level;
         let error =
             |kind| anyhow::Error::new(std::io::Error::from(kind)).context("reading settings");
         assert_eq!(

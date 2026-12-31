@@ -826,7 +826,51 @@ pub(crate) fn sanitize_event(
         return None;
     }
     attach_sentry_user(&mut event);
-    Some(scrub_event(event))
+    // The fingerprint copies the panic's context, which can include a home
+    // path. Derive it only from the scrubbed exception.
+    let mut event = scrub_event(event);
+    if let Some(key) = os_panic_fingerprint(&event) {
+        event.fingerprint = key.to_vec().into();
+    }
+    Some(event)
+}
+
+/// Group a panic on an `io::Error` by its OS code. Its Debug text quotes the
+/// OS's message in the OS's language, so tokio's "unexpected error when polling
+/// the I/O driver" filed one issue per Windows locale: RUST-N9 (English), Q3,
+/// WY, YB and ZQ. The words before the error stay in the key.
+fn os_panic_fingerprint(
+    event: &sentry::protocol::Event<'static>,
+) -> Option<[std::borrow::Cow<'static, str>; 2]> {
+    let exception = event.exception.values.first()?;
+    if exception.ty != "panic" {
+        return None;
+    }
+    let text = exception.value.as_deref()?;
+    let (head, rest) = text.split_once("Os { code: ")?;
+    let code = rest.split_once(',')?.0.trim().parse::<i32>().ok()?;
+    Some([
+        format!("panic: {}", head.trim()).into(),
+        format!("os error {code}").into(),
+    ])
+}
+
+/// Tag each panic's Sentry event with the source line that panicked. Windows
+/// builds ship no PDBs, so their stacks read `<unknown>` all the way up and a
+/// bare `PoisonError` panic (RUST-ZF) could be any lock in us, tauri or tao.
+/// Wraps Sentry's own hook, so call it after `sentry::init`.
+pub(crate) fn tag_panics_with_their_location() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let Some(at) = info.location() else {
+            return report(info);
+        };
+        // A worker's first Sentry call clones the main hub's top scope. Keep
+        // the tag off that hub even while the panic handler flushes.
+        let panic_hub = sentry::Hub::new_from_top(sentry::Hub::current());
+        panic_hub.configure_scope(|scope| scope.set_tag("panic_at", at));
+        sentry::Hub::run(std::sync::Arc::new(panic_hub), || report(info));
+    }));
 }
 
 /// Warnings (and below) already filed by this process in the last 24h, keyed by
@@ -1678,6 +1722,121 @@ mod tests {
             "headroom_desktop_lib::state",
             "stop_headroom: something else entirely"
         ));
+    }
+
+    #[test]
+    fn a_panic_reaches_sentry_with_the_line_that_panicked() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<sentry::protocol::Event<'static>>>);
+        impl sentry::Transport for Recorder {
+            fn send_envelope(&self, envelope: sentry::Envelope) {
+                if let Some(event) = envelope.event() {
+                    self.0.lock().unwrap().push(event.clone());
+                }
+            }
+        }
+        let recorder = Arc::new(Recorder::default());
+        // Installs Sentry's panic hook, as sentry::init does at launch.
+        let client = sentry::Client::from(
+            sentry::ClientOptions {
+                dsn: Some("https://public@sentry.invalid/1".parse().unwrap()),
+                transport: Some(Arc::new(recorder.clone())),
+                ..Default::default()
+            }
+            .add_integration(sentry::integrations::panic::PanicIntegration::default()),
+        );
+        let hub = Arc::new(sentry::Hub::new(
+            Some(Arc::new(client)),
+            Arc::new(Default::default()),
+        ));
+        // Simulate a worker initializing from the main hub during capture.
+        // Sentry keeps that snapshot for the lifetime of the worker.
+        let main = Arc::downgrade(&hub);
+        let (send, receive) = std::sync::mpsc::channel();
+        hub.configure_scope(|scope| {
+            scope.add_event_processor(move |event| {
+                if event.level == sentry::Level::Fatal {
+                    if let Some(main) = main.upgrade() {
+                        let _ = send.send(sentry::Hub::new_from_top(main));
+                    }
+                }
+                Some(event)
+            });
+        });
+        super::tag_panics_with_their_location();
+        sentry::Hub::run(hub, || {
+            let _ = std::panic::catch_unwind(|| panic!("poisoned"));
+            // The tag is that panic's own, not left on the thread's scope.
+            sentry::capture_message("later", sentry::Level::Error);
+        });
+        let worker = receive.try_recv().expect("worker hub");
+        worker.capture_message("worker", sentry::Level::Error);
+        let events = recorder.0.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        let at = events[0].tags.get("panic_at").expect("panic_at tag");
+        assert!(at.contains("logging.rs:"), "{at}");
+        assert!(!events[1].tags.contains_key("panic_at"));
+        assert!(!events[2].tags.contains_key("panic_at"));
+    }
+
+    #[test]
+    fn os_panic_fingerprint_uses_only_scrubbed_panic_context_and_a_numeric_code() {
+        let _home_lock = crate::test_env_lock::lock_home();
+        let home = dirs::home_dir().unwrap();
+        let key = |ty: &str, code: &str| {
+            let event = sentry::protocol::Event {
+                exception: vec![sentry::protocol::Exception {
+                    ty: ty.into(),
+                    value: Some(format!(
+                        "opening {}/settings: Os {{ code: {code}, kind: NotFound, message: \"missing\" }}",
+                        home.display()
+                    )),
+                    ..Default::default()
+                }]
+                .into(),
+                level: sentry::Level::Fatal,
+                ..Default::default()
+            };
+            super::sanitize_event(event).unwrap().fingerprint.join("|")
+        };
+        assert_eq!(key("panic", "2"), "panic: opening ~/settings:|os error 2");
+        assert_eq!(key("panic", "unknown"), "{{ default }}");
+        assert_eq!(key("Other", "2"), "{{ default }}");
+    }
+
+    #[test]
+    fn a_panic_on_an_os_error_groups_the_same_in_every_language() {
+        // RUST-N9 and RUST-ZQ verbatim.
+        let key = |value: &str| {
+            let event = sentry::protocol::Event {
+                exception: vec![sentry::protocol::Exception {
+                    ty: "panic".into(),
+                    value: Some(value.into()),
+                    ..Default::default()
+                }]
+                .into(),
+                level: sentry::Level::Fatal,
+                ..Default::default()
+            };
+            super::sanitize_event(event).unwrap().fingerprint.join("|")
+        };
+        let english = key("unexpected error when polling the I/O driver: Os { code: 1450, kind: Uncategorized, message: \"Insufficient system resources exist to complete the requested service.\" }");
+        let czech = key("unexpected error when polling the I/O driver: Os { code: 1450, kind: Uncategorized, message: \"K dokon\u{10d}en\u{ed} po\u{17e}adovan\u{e9} slu\u{17e}by nen\u{ed} k dispozici dostatek prost\u{159}edk\u{16f}.\" }");
+        assert_eq!(english, czech);
+        assert_eq!(
+            english,
+            "panic: unexpected error when polling the I/O driver:|os error 1450"
+        );
+        // Another code is another fault; any other panic keeps Sentry's grouping.
+        assert_ne!(
+            english,
+            key("unexpected error when polling the I/O driver: Os { code: 6, kind: Uncategorized, message: \"x\" }")
+        );
+        assert_eq!(
+            key("called `Result::unwrap()` on an `Err` value: PoisonError { .. }"),
+            "{{ default }}"
+        );
     }
 
     #[test]
