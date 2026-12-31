@@ -14201,33 +14201,32 @@ fn download_progress_step(
 
 /// A 206 response is usable only if its single byte range starts where the
 /// staged file ends. A proxy can return a cached slice for a different offset.
-fn download_range_matches(response: &reqwest::blocking::Response, offset: u64) -> bool {
-    fn parse(value: &str) -> Option<(u64, u64)> {
-        let (unit, range) = value.split_once(' ')?;
-        let (bounds, total) = range.split_once('/')?;
-        let (start, end) = bounds.split_once('-')?;
-        let start = start.parse::<u64>().ok()?;
-        let end = end.parse::<u64>().ok()?.checked_add(1)?;
-        if !unit.eq_ignore_ascii_case("bytes")
-            || end <= start
-            || (total != "*" && total.parse::<u64>().ok()? < end)
-        {
-            return None;
-        }
-        Some((start, end))
-    }
-
-    response
+/// Return the file size, or the end of the range if the size is unknown.
+fn download_range_extent(response: &reqwest::blocking::Response, offset: u64) -> Option<u64> {
+    let value = response
         .headers()
-        .get(reqwest::header::CONTENT_RANGE)
-        .and_then(|header| parse(header.to_str().ok()?))
-        .is_some_and(|(start, end)| {
-            offset > 0
-                && start == offset
-                && response
-                    .content_length()
-                    .is_none_or(|len| len == end - start)
-        })
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    let (unit, range) = value.split_once(' ')?;
+    let (bounds, total) = range.split_once('/')?;
+    let (start, end) = bounds.split_once('-')?;
+    let start = start.parse::<u64>().ok()?;
+    let end = end.parse::<u64>().ok()?.checked_add(1)?;
+    let extent = if total == "*" {
+        end
+    } else {
+        total.parse().ok()?
+    };
+    (unit.eq_ignore_ascii_case("bytes")
+        && offset > 0
+        && start == offset
+        && end > start
+        && extent >= end
+        && response
+            .content_length()
+            .is_none_or(|len| len == end - start))
+    .then_some(extent)
 }
 
 /// Download `url` to `destination` with an optional progress callback.
@@ -14288,6 +14287,7 @@ where
     // Downloads hold a process-wide lock, so real waits add up in the tests.
     const BACKOFF: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 1000 });
     let mut furthest: u64 = 0;
+    let mut retry_ceiling = None;
     let mut attempt = 0;
 
     while attempt < MAX_ATTEMPTS {
@@ -14330,9 +14330,16 @@ where
 
             let mut hasher = Sha256::new();
             let resumed = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-            if resumed && !download_range_matches(&response, offset) {
-                bail!("unexpected Content-Range downloading {url} at byte {offset}");
-            }
+            // A proxy can keep advertising another slice past the last one.
+            // Only grant extra retries within the first known extent. A
+            // chunked transfer can first provide it in a resumed response.
+            let extent = if resumed {
+                Some(download_range_extent(&response, offset).with_context(|| {
+                    format!("unexpected Content-Range downloading {url} at byte {offset}")
+                })?)
+            } else {
+                response.content_length()
+            };
             let mut file = if resumed {
                 std::io::copy(
                     &mut std::fs::File::open(&tmp_path)
@@ -14361,6 +14368,7 @@ where
                     Ok(n) => n,
                     Err(e) => {
                         keep_partial = expected_sha256.is_some();
+                        retry_ceiling = retry_ceiling.or(extent);
                         return Err(anyhow::Error::new(e).context("reading download body"));
                     }
                 };
@@ -14417,7 +14425,9 @@ where
                 attempt += 1;
                 if keep_partial {
                     let reached = std::fs::metadata(&tmp_path).map_or(0, |m| m.len());
-                    if reached >= furthest + MIN_GAIN {
+                    if reached >= furthest + MIN_GAIN
+                        && retry_ceiling.is_some_and(|limit| reached < limit)
+                    {
                         furthest = reached;
                         attempt = 1;
                     }
@@ -27154,6 +27164,27 @@ Always run the linter first.
     /// outlasts the five attempts a stuck download gets.
     #[test]
     fn a_download_that_keeps_moving_forward_outlasts_the_attempt_limit() {
+        check_cut_download(CutReply::Fixed);
+    }
+
+    #[test]
+    fn a_download_can_learn_its_size_from_a_chunked_range_reply() {
+        check_cut_download(CutReply::Chunked);
+    }
+
+    #[test]
+    fn a_download_with_a_growing_total_cannot_renew_its_retries_forever() {
+        check_cut_download(CutReply::Growing);
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum CutReply {
+        Fixed,
+        Chunked,
+        Growing,
+    }
+
+    fn check_cut_download(reply: CutReply) {
         use std::io::{BufRead, Write};
         const PIECE: usize = 1024 * 1024;
         const PIECES: usize = 6;
@@ -27163,43 +27194,81 @@ Always run the linter first.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let served = body.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
+        let server = std::thread::spawn(move || {
+            let mut requests = 0;
+            for stream in listener.incoming().take(PIECES) {
                 let mut stream = stream.expect("accept");
-                let from = std::io::BufReader::new(&stream)
-                    .lines()
-                    .map(|line| line.expect("request header"))
-                    .take_while(|line| !line.is_empty())
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("range: bytes=")
-                            .and_then(|range| range.trim_end_matches('-').parse::<usize>().ok())
-                    })
-                    .unwrap_or(0);
-                let total = served.len();
-                write!(
-                    stream,
-                    "HTTP/1.1 {}\r\ncontent-length: {}\r\ncontent-range: bytes {from}-{}/{total}\r\nconnection: close\r\n\r\n",
-                    if from > 0 { "206 Partial Content" } else { "200 OK" },
-                    total - from,
-                    total - 1,
-                )
-                .expect("head");
-                stream
-                    .write_all(&served[from..total.min(from + PIECE)])
-                    .expect("piece");
+                let mut from = 0;
+                let mut lines = std::io::BufReader::new(&stream).lines();
+                if lines.next().is_none() {
+                    break; // The test closed the server after the last attempt.
+                }
+                for line in lines {
+                    let line = line.expect("header").to_ascii_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(range) = line.strip_prefix("range: bytes=") {
+                        from = range.trim_end_matches('-').parse::<usize>().unwrap();
+                    }
+                }
+                requests += 1;
+                let total = if reply == CutReply::Growing {
+                    // Always promise two more pieces, even past the original end.
+                    from + 2 * PIECE
+                } else {
+                    served.len()
+                };
+                if from > 0 {
+                    write!(stream, "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes {from}-{}/{total}\r\n", total - 1).unwrap();
+                } else {
+                    write!(stream, "HTTP/1.1 200 OK\r\n").unwrap();
+                }
+                let piece = &served[from..total.min(from + PIECE)];
+                if reply == CutReply::Chunked {
+                    write!(
+                        stream,
+                        "transfer-encoding: chunked\r\nconnection: close\r\n\r\n{:x}\r\n",
+                        piece.len()
+                    )
+                    .unwrap();
+                    stream.write_all(piece).unwrap();
+                    write!(stream, "\r\n").unwrap();
+                    if from + piece.len() == total {
+                        write!(stream, "0\r\n\r\n").unwrap();
+                    }
+                } else {
+                    write!(
+                        stream,
+                        "content-length: {}\r\nconnection: close\r\n\r\n",
+                        total - from
+                    )
+                    .unwrap();
+                    stream.write_all(piece).unwrap();
+                }
             }
+            requests
         });
         let dir = tempfile::tempdir().expect("tempdir");
         let dest = dir.path().join("python.tar.gz");
-        super::download_to_path_with_progress(
+        let result = super::download_to_path_with_progress(
             &format!("http://127.0.0.1:{port}/python.tar.gz"),
             &dest,
             Some(&sha),
             |_, _| {},
-        )
-        .expect("a download that keeps gaining finishes");
-        assert!(fs::read(&dest).expect("read") == body);
+        );
+        if !server.is_finished() {
+            let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        }
+        let requests = server.join().expect("server");
+        if reply == CutReply::Growing {
+            assert_eq!(requests, 5);
+            assert!(result.is_err());
+            assert!(!dest.exists() && !dest.with_extension("partial").exists());
+        } else {
+            result.expect("a download that keeps gaining finishes");
+            assert!(fs::read(&dest).expect("read") == body);
+        }
     }
 
     #[test]
