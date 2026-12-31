@@ -2495,7 +2495,10 @@ fn start_bootstrap(app: AppHandle) -> Result<(), String> {
                 &state.tool_manager.rtk_entrypoint(),
                 &state.tool_manager.managed_python(),
             ) {
-                log::warn!("RTK integrations failed after start_bootstrap thread: {err:#}");
+                log::log!(
+                    client_adapters::user_file_failure_level(&err),
+                    "RTK integrations failed after start_bootstrap thread: {err:#}"
+                );
             }
         }
 

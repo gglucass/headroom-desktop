@@ -10635,7 +10635,12 @@ impl ToolManager {
                     && !codex_plugin_disabled(plugin)
             });
             if let Err(err) = crate::client_adapters::set_codex_skill_nudge(id, skill, on) {
-                log::warn!("{id}: Codex skill nudge failed: {err:#}");
+                // An AGENTS.md the OS keeps us out of (RUST-ZG/ZH/ZK/ZM) only
+                // costs the nudge: the skill still runs when asked for.
+                log::log!(
+                    crate::client_adapters::user_file_failure_level(&err),
+                    "{id}: Codex skill nudge failed: {err:#}"
+                );
             }
         }
     }

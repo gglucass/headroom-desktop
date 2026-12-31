@@ -860,7 +860,11 @@ impl AppState {
             &self.tool_manager.rtk_entrypoint(),
             &self.tool_manager.managed_python(),
         ) {
-            log::warn!("RTK integrations failed during warm_runtime_on_launch: {err:#}");
+            // RUST-ZN: Windows denied replacing the hook script; the old one stays.
+            log::log!(
+                crate::client_adapters::user_file_failure_level(&err),
+                "RTK integrations failed during warm_runtime_on_launch: {err:#}"
+            );
         }
 
         // Before the proxy starts: venvs that got markitdown[all] before
