@@ -4129,6 +4129,13 @@ pub(crate) struct UpgradeBootDiagnostics {
     pub pip_output_tail: String,
 }
 
+/// The signed Windows runtime downloads directly from GitHub, without pip.
+/// Match the downloader's own context, not words in a smoke test's log tail.
+fn download_body_interrupted(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.to_string() == "reading download body")
+}
+
 /// The upgrade died on a pip run the pip runner files under `network`: the
 /// machine's network refused PyPI (a web filter's 403, an offline host).
 pub(crate) fn upgrade_pip_network_refused(err: &anyhow::Error) -> bool {
@@ -4223,7 +4230,7 @@ pub(crate) fn capture_upgrade_failure(
     // reopened RUST-29 after its WinError 32 fix had shipped.
     // The network refusing PyPI is the same kind of verdict: a 403 from the
     // release-train guest's network-deny run reopened RUST-29 on 0.9.47-rc.7.
-    let network_refused = upgrade_pip_network_refused(err);
+    let network_refused = upgrade_pip_network_refused(err) || download_body_interrupted(err);
     // A base interpreter that lost a stdlib file fails every pip run through
     // it; the start path discards it for bootstrap to re-fetch and files
     // `startup_runtime_missing_stdlib`. One AV-hit host reopened RUST-29 on
@@ -4691,6 +4698,9 @@ pub(crate) fn endpoint_protection_hint_runtime() -> String {
 
 /// Map common runtime-upgrade failure modes to a short user-facing hint.
 pub(crate) fn classify_upgrade_error(err: &anyhow::Error) -> Option<String> {
+    if download_body_interrupted(err) {
+        return Some("The runtime download was interrupted. Check your network and retry.".into());
+    }
     // The chain as `{err:#}` renders it, but a pip failure contributes only
     // its stderr: stdout is one line per locked package, and `networkx` read
     // as a network error on every failed dependency pass (disk full, file
@@ -19549,7 +19559,7 @@ Some unrelated content.
     }
 
     #[test]
-    fn out_of_memory_upgrade_reports_keep_the_machine_cause() {
+    fn environmental_upgrade_reports_keep_the_machine_cause() {
         use std::sync::{Arc, Mutex};
         #[derive(Default)]
         struct Recorder(Mutex<Vec<sentry::protocol::Event<'static>>>);
@@ -19571,6 +19581,9 @@ Some unrelated content.
             Arc::new(Default::default()),
         ));
         let memory = "OpenBLAS error: Memory allocation still failed after 10 retries, giving up.";
+        let cut = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+            .context("reading download body")
+            .context("installing signed runtime");
         sentry::Hub::run(hub, || {
             // Boot validation can carry the startup error in either channel.
             for (err, diagnostics) in [
@@ -19595,6 +19608,9 @@ Some unrelated content.
                     diagnostics,
                 );
             }
+            super::capture_upgrade_failure(
+                &cut, true, "install", None, None, None, None, None, None,
+            );
             // A refusal after a failed recovery files nothing: its cause did.
             super::capture_upgrade_failure(
                 &anyhow::Error::new(crate::tool_manager::RecoveryIncomplete),
@@ -19609,14 +19625,25 @@ Some unrelated content.
             );
         });
         let events = recorder.0.lock().unwrap();
-        assert_eq!(events.len(), 2);
-        for event in events.iter() {
+        assert_eq!(events.len(), 3);
+        for event in &events[..2] {
             assert_eq!(event.level, sentry::Level::Warning);
             assert_eq!(
                 event.fingerprint.as_ref(),
                 &["runtime_upgrade", "boot_validation", "out_of_memory"]
             );
         }
+        assert_eq!(events[2].level, sentry::Level::Warning);
+        assert_eq!(
+            events[2].fingerprint.as_ref(),
+            &["runtime_upgrade", "install", "network"]
+        );
+        let hint = classify_upgrade_error(&cut).expect("interrupted download hint");
+        assert!(hint.contains("network") && !hint.contains("PyPI"), "{hint}");
+        assert_eq!(
+            classify_upgrade_error(&anyhow::anyhow!("smoke test log: reading download body")),
+            None
+        );
     }
 
     #[test]
